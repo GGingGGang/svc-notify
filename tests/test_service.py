@@ -1,7 +1,7 @@
 import unittest
 import base64
 from datetime import datetime, timedelta, timezone
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 from app.config import Settings
 from app.batch import BatchUnavailable
@@ -38,7 +38,7 @@ class FakeStore:
         self.saved.append(result)
         return result
 
-    def history(self, _user, from_at, to_at, _limit=100):
+    def history(self, _user, from_at, to_at, _limit=100, schedule_id=None):
         self.history_range = (from_at, to_at)
         return []
 
@@ -118,6 +118,58 @@ class NotifyServiceTest(unittest.TestCase):
         self.batch.reminder_history.side_effect = BatchUnavailable("batch_unavailable")
         with self.assertRaises(ServiceError) as caught:
             self.service.history("user", {})
+        self.assertEqual((caught.exception.status, caught.exception.code), (503, "history_incomplete"))
+
+    def test_scoped_history_merges_then_limits_with_ids_on_all_sources(self):
+        sid = "12345678-abcd-4321-abcd-0123456789ab"
+
+        def row(dispatch, day, status="pending"):
+            return {"dispatch_id": dispatch, "schedule_id": sid, "channel": "telegram",
+                    "status": status, "scheduled_at": f"2026-10-{day}T12:00:00Z"}
+
+        self.store.history = Mock(return_value=[row("both", 14, "sent"), row("local", 13, "unknown")])
+        self.batch.reminder_history.return_value = [row("both", 14), row("remote", 12), row("old", 11)]
+        page = self.service.history("owner", {"schedule_id": [sid], "limit": ["3"]})
+        self.assertEqual(page["schedule_id"], sid)
+        self.assertEqual([(item["dispatch_id"], item["status"], item["schedule_id"])
+                          for item in page["notifications"]],
+                         [("both", "sent", sid), ("local", "unknown", sid), ("remote", "pending", sid)])
+
+    def test_scoped_history_uses_the_same_tiebreaker_for_both_ledgers(self):
+        sid = "12345678-abcd-4321-abcd-0123456789ab"
+        row = {"schedule_id": sid, "channel": "telegram", "status": "sent",
+               "scheduled_at": "2026-10-14T12:00:00Z"}
+        self.store.history = Mock(return_value=[dict(row, dispatch_id="b")])
+        self.batch.reminder_history.return_value = [dict(row, dispatch_id="a")]
+        result = self.service.history("owner", {"schedule_id": [sid], "limit": ["1"]})
+        self.assertEqual([item["dispatch_id"] for item in result["notifications"]], ["b"])
+
+    def test_history_sql_binds_owner_and_schedule_before_limit(self):
+        store = Mock(spec=Store)
+        store.connect = MagicMock()
+        cursor = store.connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+        cursor.fetchall.return_value = []
+        now = datetime.now(timezone.utc)
+        Store.history(store, "owner", now - timedelta(days=1), now, 1, "schedule")
+        sql, args = cursor.execute.call_args.args
+        self.assertIn("h.user_id=%s AND h.schedule_id=%s AND h.is_test=0", sql.split("ORDER BY")[0])
+        self.assertIn("DESC, h.dispatch_id DESC LIMIT %s", sql)
+        self.assertEqual(args[:2], ("owner", "schedule"))
+        self.assertEqual(args[-1], 1)
+
+    def test_scoped_history_rejects_mixed_or_incomplete_results(self):
+        sid = "12345678-abcd-4321-abcd-0123456789ab"
+        query = {"schedule_id": [sid]}
+        for bad in ({}, {"schedule_id": "other"}, {"schedule_id": sid, "is_test": True},
+                    {"schedule_id": sid, "user_id": "other"}):
+            self.batch.reminder_history.return_value = [dict(bad, dispatch_id="x", channel="telegram",
+                status="pending", scheduled_at="2026-10-10T12:00:00Z")]
+            with self.subTest(row=bad), self.assertRaises(ServiceError) as caught:
+                self.service.history("owner", query)
+            self.assertEqual((caught.exception.status, caught.exception.code), (503, "history_incomplete"))
+        self.batch.reminder_history.side_effect = BatchUnavailable()
+        with self.assertRaises(ServiceError) as caught:
+            self.service.history("owner", query)
         self.assertEqual((caught.exception.status, caught.exception.code), (503, "history_incomplete"))
 
     def test_history_merge_deduplicates_dispatch_and_uses_batch_exhaustion(self):

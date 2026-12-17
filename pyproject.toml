@@ -10,6 +10,7 @@ dependencies = [
     "PyJWT[crypto]>=2.10,<3",
     "PyMySQL>=1.1,<2",
     "nats-py>=2.9,<3",
+    "tzdata>=2025.2",
 ]
 
 [tool.setuptools.packages.find]

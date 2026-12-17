@@ -55,3 +55,11 @@
 - legacy `notify_deleted_users` tombstone을 감지하면 `notify_user_state.deleted_at` 마이그레이션을 시도한 쓰기 거부와 별도 commit한다. 이후 호출자가 transaction을 rollback하더라도 삭제 tombstone 변환은 보존되고 계정 데이터 재생성은 차단된다.
 - NATS JetStream 통합 테스트 retention enum을 설치된 nats-py API의 `RetentionPolicy.WORK_QUEUE`로 수정했다. 테스트를 건너뛰지 않고 local CI service에 대해 실제 실행하도록 유지한다.
 - 검증: 로컬에서는 59개 중 49개 통과, MySQL/NATS 통합 10개는 서비스 부재로 skip했다. 이후 위 CI 실행에서 통합 테스트를 포함한 59개 전체가 통과했다. compileall 및 diff check도 통과했다.
+
+## NTF-008 일정별 이력 조회 (2026-12-17)
+
+- 인증된 `GET /notifications`에 선택적 `schedule_id` 필터를 추가했다. 하이픈이 있는 UUID 하나만 받고 대소문자를 소문자로 통일한다. 빈 값·중복·형식 오류는 400이다. 기존 기간·행 제한과 발송 건별 병합 규칙, 필터 생략 시 응답은 유지한다.
+- notify는 사용자·일정·테스트 제외 조건을 SQL LIMIT 전에 적용한다. batch에도 같은 필터를 전달하며, 응답 최상위와 각 행의 일정 ID를 검증한다. 이전 batch가 필터를 무시하거나 잘못된 행을 보내면 `503 history_incomplete`로 처리한다. 필터를 적용한 공개 응답에도 최상위와 각 행에 일정 ID를 포함한다. 배포 순서는 batch → notify → web이다.
+- Windows에서 IANA 시간대 DB 부재로 방해 금지 및 메시지 시간 표시 테스트 3건이 실패했다. `zoneinfo`의 대체 데이터인 `tzdata`를 의존성에 추가해 재검증했다.
+- 같은 시각의 알림은 두 서비스에서 모두 발송 ID 내림차순으로 정렬한다. 두 이력을 병합한 후에도 같은 기준으로 건수 제한을 적용한다.
+- Windows Python 3.13 격리 의존성 경로에서 `py -3.13 -B -m unittest discover -s tests` 66개 중 55개 통과, MySQL·NATS 통합 11개 생략. 실제 MySQL의 사용자·일정 격리 및 LIMIT 순서는 CI 통합 테스트에 추가했으며 로컬에서는 SQL 바인딩을 검증했다. `git diff --check` 통과. 운영 설정과 준비 상태 판정은 변경하지 않았다.

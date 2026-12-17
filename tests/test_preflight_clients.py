@@ -77,6 +77,22 @@ class PreflightClientTest(unittest.TestCase):
         self.assertEqual(rows, [])
         self.assertIn("/internal/users/user%2Fone/reminders?", request.full_url)
         self.assertIn("limit=100", request.full_url)
+        self.assertNotIn("schedule_id", request.full_url)
+        self.assertEqual(request.get_header("Authorization"), "Bearer service-secret")
+
+    @patch("app.batch.urllib.request.urlopen")
+    def test_history_requires_scope_confirmation_even_for_empty_pages(self, urlopen):
+        sid = "12345678-abcd-4321-abcd-0123456789ab"
+        client = BatchClient(self.settings)
+        args = ("user", "2026-10-01T00:00:00Z", "2026-10-29T00:00:00Z", 2, sid)
+        for body in ({"reminders": []}, {"schedule_id": "other", "reminders": []}):
+            urlopen.return_value = Response(body)
+            with self.assertRaises(BatchUnavailable):
+                client.reminder_history(*args)
+        urlopen.return_value = Response({"schedule_id": sid, "reminders": []})
+        self.assertEqual(client.reminder_history(*args), [])
+        request = urlopen.call_args.args[0]
+        self.assertIn("schedule_id=" + sid, request.full_url)
         self.assertEqual(request.get_header("Authorization"), "Bearer service-secret")
 
     @patch("app.batch.urllib.request.urlopen", side_effect=HTTPError("http://batch.test", 503, "unavailable", {}, None))

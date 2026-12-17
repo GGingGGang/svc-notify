@@ -117,6 +117,12 @@ class NotifyService:
         return {"quiet_hours": quiet, "timezone": status["timezone"]}
 
     def history(self, user_id: str, query: dict[str, list[str]]) -> dict[str, Any]:
+        schedule_id = None
+        if "schedule_id" in query:
+            values = query["schedule_id"]
+            if len(values) != 1 or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", values[0]):
+                raise ServiceError(400, "invalid_schedule_id")
+            schedule_id = values[0].lower()
         now = datetime.now(timezone.utc)
         try:
             from_at = _query_date(query, "from", now - timedelta(days=30))
@@ -127,14 +133,24 @@ class NotifyService:
         if from_at >= to_at or to_at - from_at > timedelta(days=30) or to_at > now + timedelta(minutes=1) or not 1 <= limit <= 100:
             raise ServiceError(400, "invalid_date_range")
         try:
-            local = self._store().history(user_id, from_at, to_at, limit)
-            remote = self.batch.reminder_history(user_id, _wire_date(from_at), _wire_date(to_at), limit)
+            local = self._store().history(user_id, from_at, to_at, limit, schedule_id)
+            remote = self.batch.reminder_history(user_id, _wire_date(from_at), _wire_date(to_at), limit, schedule_id)
         except BatchUnavailable as exc:
             raise ServiceError(503, "history_incomplete") from exc
         try:
+            if schedule_id is not None:
+                # Filtering a limited, mixed page here could silently hide older reminders.
+                for row in (*local, *remote):
+                    if (not isinstance(row, dict) or row.get("schedule_id") != schedule_id
+                            or row.get("is_test") or row.get("user_id", user_id) != user_id):
+                        raise ValueError("history scope mismatch")
             notifications = _merge_histories(local, remote, limit)
         except (TypeError, ValueError, KeyError) as exc:
             raise ServiceError(503, "history_incomplete") from exc
+        if schedule_id is not None:
+            for row in notifications:
+                row["schedule_id"] = schedule_id
+            return {"schedule_id": schedule_id, "notifications": notifications}
         return {"notifications": notifications}
 
     def request_test(self, user_id: str, channel_id: str, idempotency_key: str) -> dict[str, Any]:
@@ -392,7 +408,9 @@ def _merge_histories(local: list[dict[str, Any]], remote: list[dict[str, Any]], 
             batch_row["id"] = item["id"]
 
     rows = list(by_dispatch.values())
-    rows.sort(key=lambda item: _parse_date(item.get("scheduled_at") or item.get("created_at")), reverse=True)
+    # Match both SQL queries so simultaneous dispatches keep their order across pages.
+    rows.sort(key=lambda item: (_parse_date(item.get("scheduled_at") or item.get("created_at")),
+                                item["dispatch_id"]), reverse=True)
     return rows[:limit]
 
 

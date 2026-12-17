@@ -1,7 +1,8 @@
 import json
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from app.config import Settings
@@ -27,6 +28,35 @@ class ServerTest(unittest.TestCase):
         with urlopen(f"{self.base_url}/healthz", timeout=5) as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(json.loads(response.read()), {"status": "ok"})
+
+    def test_history_requires_auth_and_a_single_canonical_schedule_id(self):
+        sid = "12345678-abcd-4321-abcd-0123456789ab"
+        url = f"{self.base_url}/v1/notify/notifications?schedule_id="
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(url + sid, timeout=5)
+        self.assertEqual(caught.exception.code, 401)
+        notify = self.server.notify
+        notify.auth.user_id = Mock(return_value="owner")
+        notify.store = Mock(available=True)
+        notify.store.history.return_value = []
+        notify.batch.reminder_history = Mock(return_value=[])
+        for bad in ("", sid.replace("-", ""), "%7B" + sid + "%7D", sid + "z",
+                    sid + "&schedule_id=", sid + "&schedule_id=" + sid):
+            with self.subTest(bad=bad), self.assertRaises(HTTPError) as caught:
+                urlopen(Request(url + bad, headers={"Authorization": "Bearer test"}), timeout=5)
+            self.assertEqual(caught.exception.code, 400)
+            self.assertEqual(json.load(caught.exception), {"error": "invalid_schedule_id"})
+        notify.store.history.assert_not_called()
+        notify.batch.reminder_history.assert_not_called()
+        with urlopen(Request(url + sid.upper(), headers={"Authorization": "Bearer test"}), timeout=5) as response:
+            self.assertEqual(json.load(response), {"schedule_id": sid, "notifications": []})
+        notify.auth.user_id.assert_called_with("Bearer test")
+        for source in (notify.store.history, notify.batch.reminder_history):
+            self.assertEqual(source.call_args.args[0], "owner")
+            self.assertEqual(source.call_args.args[-1], sid)
+        with urlopen(Request(self.base_url + "/notifications?from=&to=&limit=",
+                             headers={"Authorization": "Bearer test"}), timeout=5) as response:
+            self.assertEqual(json.load(response), {"notifications": []})
 
     def test_internal_channel_capability_requires_service_bearer(self) -> None:
         self.server.settings = Settings(http_host="127.0.0.1", http_port=0, internal_service_token="secret")

@@ -4,7 +4,7 @@ import json
 import logging
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 from urllib.parse import unquote
 import hmac
 
@@ -144,7 +144,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             result = self.server.notify.request_test(user_id, body["channel_id"], self.headers.get("Idempotency-Key", ""))
             self._json(HTTPStatus.ACCEPTED, result)
         elif method == "GET" and path == "/notifications":
-            self._json(HTTPStatus.OK, self.server.notify.history(user_id, parse_qs(urlsplit(self.path).query)))
+            # Legacy range parameters ignore blanks. A blank schedule filter must never widen scope.
+            query: dict[str, list[str]] = {}
+            for key, value in parse_qsl(urlsplit(self.path).query, keep_blank_values=True):
+                if value or key == "schedule_id":
+                    query.setdefault(key, []).append(value)
+            self._json(HTTPStatus.OK, self.server.notify.history(user_id, query))
         elif path.startswith("/channels/") and path.endswith("/consent") and method == "PATCH":
             channel_id = path[len("/channels/"):-len("/consent")].strip("/")
             body = self._body()

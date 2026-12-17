@@ -37,6 +37,29 @@ class MySQLStoreIntegrationTest(unittest.TestCase):
         self.store.ensure_schema()
         self.assertTrue(self.store.ping())
 
+    def test_scoped_history_filters_owner_schedule_and_tests_before_limit(self):
+        owner, other, sid, target = (str(uuid.uuid4()) for _ in range(4))
+        self.addCleanup(self.store.delete_user, owner, str(uuid.uuid4()))
+        self.addCleanup(self.store.delete_user, other, str(uuid.uuid4()))
+        now = datetime.now(timezone.utc)
+        with self.store.connect() as conn, conn.cursor() as cursor:
+            for minutes, (user, schedule, test) in enumerate([
+                    (other, sid, 0), (owner, str(uuid.uuid4()), 0), (owner, sid, 1), (owner, sid, 0)], 1):
+                cursor.execute(
+                    "INSERT INTO notification_history(id,dispatch_id,user_id,schedule_id,channel,status,scheduled_at,is_test) "
+                    "VALUES(%s,%s,%s,%s,'telegram','sent',%s,%s)",
+                    (str(uuid.uuid4()), target if minutes == 4 else str(uuid.uuid4()), user, schedule,
+                     (now - timedelta(minutes=minutes)).replace(tzinfo=None), test),
+                )
+            conn.commit()
+        start = now - timedelta(hours=1)
+        rows = self.store.history(owner, start, now, 1, sid)
+        self.assertEqual([(r["dispatch_id"], r["schedule_id"]) for r in rows], [(target, sid)])
+        all_rows = self.store.history(owner, start, now)
+        self.assertEqual(len(all_rows), 3)
+        self.assertTrue(any(row["is_test"] for row in all_rows))
+        self.assertTrue(all("schedule_id" not in row for row in all_rows))
+
     def test_legacy_tombstone_blocks_resurrection_and_migrates_to_user_lock(self):
         user_id = str(uuid.uuid4())
         fingerprint = self.store._opaque_id(user_id)
