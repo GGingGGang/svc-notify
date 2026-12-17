@@ -37,6 +37,18 @@ class MySQLStoreIntegrationTest(unittest.TestCase):
         self.store.ensure_schema()
         self.assertTrue(self.store.ping())
 
+    def test_quiet_hours_round_trip_preserves_padded_times_and_can_be_cleared(self):
+        owner, other = str(uuid.uuid4()), str(uuid.uuid4())
+        self.addCleanup(self.store.delete_user, owner, str(uuid.uuid4()))
+        self.assertIsNone(self.store.preferences_quiet(owner))
+        for start, end in (("22:00", "07:05"), ("00:00", "09:00"), ("08:01", "23:59")):
+            self.store.set_preferences(owner, start, end)
+            self.assertEqual(self.store.preferences_quiet(owner), (start, end))
+            self.assertEqual(self.store.get_preferences(owner), {"quiet_hours": {"start": start, "end": end}})
+            self.assertIsNone(self.store.preferences_quiet(other))
+        self.store.set_preferences(owner, None, None)
+        self.assertEqual(self.store.get_preferences(owner), {"quiet_hours": None})
+
     def test_scoped_history_filters_owner_schedule_and_tests_before_limit(self):
         owner, other, sid, target = (str(uuid.uuid4()) for _ in range(4))
         self.addCleanup(self.store.delete_user, owner, str(uuid.uuid4()))

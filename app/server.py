@@ -144,10 +144,11 @@ class RequestHandler(BaseHTTPRequestHandler):
             result = self.server.notify.request_test(user_id, body["channel_id"], self.headers.get("Idempotency-Key", ""))
             self._json(HTTPStatus.ACCEPTED, result)
         elif method == "GET" and path == "/notifications":
-            # Legacy range parameters ignore blanks. A blank schedule filter must never widen scope.
+            params = parse_qsl(urlsplit(self.path).query, keep_blank_values=True)
+            legacy = not any(key in {"view", "days"} for key, _ in params)
             query: dict[str, list[str]] = {}
-            for key, value in parse_qsl(urlsplit(self.path).query, keep_blank_values=True):
-                if value or key == "schedule_id":
+            for key, value in params:
+                if value or key == "schedule_id" or not legacy:
                     query.setdefault(key, []).append(value)
             self._json(HTTPStatus.OK, self.server.notify.history(user_id, query))
         elif path.startswith("/channels/") and path.endswith("/consent") and method == "PATCH":

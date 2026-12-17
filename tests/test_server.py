@@ -71,6 +71,30 @@ class ServerTest(unittest.TestCase):
             urlopen(f"{self.base_url}/internal/users/user-123/channels", timeout=5)
         self.assertEqual(raised.exception.code, 401)
 
+    def test_upcoming_requires_auth_and_preserves_blank_parameters(self):
+        url = self.base_url + "/notifications?view=upcoming"
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(url, timeout=5)
+        self.assertEqual(caught.exception.code, 401)
+        owner = "12345678-1234-1234-1234-123456789abc"
+        notify = self.server.notify
+        notify.auth.user_id = Mock(return_value=owner)
+        notify.auth.account_status = Mock(return_value={"active": True, "timezone": "UTC"})
+        notify.store = Mock(available=True)
+        notify.store.preferences_quiet.return_value = None
+        notify.batch.upcoming_reminders = Mock(return_value={
+            "view": "upcoming", "user_id": owner, "has_more": False, "reminders": []})
+        for bad in ("&from=", "&to", "&view=", "&days=1&days=", "&limit=", "&schedule_id="):
+            with self.subTest(bad=bad), self.assertRaises(HTTPError) as caught:
+                urlopen(Request(url + bad, headers={"Authorization": "Bearer test"}), timeout=5)
+            self.assertEqual(caught.exception.code, 400)
+        notify.auth.account_status.assert_not_called()
+        with urlopen(Request(url, headers={"Authorization": "Bearer test"}), timeout=5) as response:
+            body = json.load(response)
+            self.assertEqual(body["view"], "upcoming")
+            self.assertNotIn("user_id", body)
+            self.assertEqual(body["notifications"], [])
+
     def test_healthz_continues_incoming_trace_context(self) -> None:
         with patch("app.server.trace.get_tracer") as get_tracer, patch(
             "app.server.propagate.extract", wraps=__import__("opentelemetry").propagate.extract

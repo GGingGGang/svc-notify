@@ -21,6 +21,13 @@ def _utc_naive(value: datetime | None = None) -> datetime:
     return (value or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(tzinfo=None)
 
 
+def _quiet_time(value: timedelta) -> str:
+    # PyMySQL returns TIME as timedelta, whose string form has unpadded hours and seconds.
+    if not isinstance(value, timedelta) or value.days != 0 or value.microseconds or value.seconds % 60:
+        raise RuntimeError("invalid stored quiet hours")
+    return f"{value.seconds // 3600:02d}:{value.seconds // 60 % 60:02d}"
+
+
 class Store:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -222,12 +229,8 @@ class Store:
         return changed
 
     def get_preferences(self, user_id: str) -> dict[str, Any]:
-        with self.connect() as conn, conn.cursor() as cursor:
-            cursor.execute("SELECT quiet_start,quiet_end FROM notify_preferences WHERE user_id=%s", (user_id,))
-            row = cursor.fetchone()
-        return {"quiet_hours": None if row is None or row["quiet_start"] is None else {
-            "start": str(row["quiet_start"])[:5], "end": str(row["quiet_end"])[:5]
-        }}
+        quiet = self.preferences_quiet(user_id)
+        return {"quiet_hours": None if quiet is None else {"start": quiet[0], "end": quiet[1]}}
 
     def set_preferences(self, user_id: str, quiet_start: str | None, quiet_end: str | None) -> None:
         with self.connect() as conn, conn.cursor() as cursor:
@@ -340,9 +343,9 @@ class Store:
         with self.connect() as conn, conn.cursor() as cursor:
             cursor.execute("SELECT quiet_start,quiet_end FROM notify_preferences WHERE user_id=%s", (user_id,))
             row = cursor.fetchone()
-        if row is None or row["quiet_start"] is None or row["quiet_end"] is None:
+        if row is None or (row["quiet_start"] is None and row["quiet_end"] is None):
             return None
-        return str(row["quiet_start"]), str(row["quiet_end"])
+        return _quiet_time(row["quiet_start"]), _quiet_time(row["quiet_end"])
 
     def claim_dispatch(self, event: dict[str, Any], channel_id: str, scheduled_at: datetime) -> tuple[str, dict[str, Any] | None]:
         dispatch_id = event["dispatch_id"]

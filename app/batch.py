@@ -45,10 +45,21 @@ class BatchClient:
 
     def reminder_history(self, user_id: str, from_at: str, to_at: str, limit: int = 100,
                          schedule_id: str | None = None) -> list[dict[str, Any]]:
+        body = self._reminders(user_id, from_at, to_at, limit, schedule_id, upcoming=False)
+        return body["reminders"]
+
+    def upcoming_reminders(self, user_id: str, from_at: str, to_at: str, limit: int,
+                           schedule_id: str | None) -> dict[str, Any]:
+        return self._reminders(user_id, from_at, to_at, limit, schedule_id, upcoming=True)
+
+    def _reminders(self, user_id: str, from_at: str, to_at: str, limit: int, schedule_id: str | None,
+                   *, upcoming: bool) -> dict[str, Any]:
         if not self.settings.internal_service_token:
             raise BatchUnavailable("batch_unavailable")
         user = urllib.parse.quote(str(user_id), safe="")
         params = {"from": from_at, "to": to_at, "limit": str(limit)}
+        if upcoming:
+            params["view"] = "upcoming"
         if schedule_id is not None:
             params["schedule_id"] = schedule_id
         query = urllib.parse.urlencode(params)
@@ -59,12 +70,15 @@ class BatchClient:
         })
         try:
             with urllib.request.urlopen(request, timeout=2) as response:
-                body = json.loads(response.read(65536))
+                payload = response.read(65537)
+                if len(payload) > 65536:
+                    raise BatchUnavailable("batch_contract_mismatch")
+                body = json.loads(payload)
                 if response.status != 200 or not isinstance(body, dict) or not isinstance(body.get("reminders"), list):
                     raise BatchUnavailable("batch_unavailable")
                 if schedule_id is not None and body.get("schedule_id") != schedule_id:
                     raise BatchUnavailable("batch_contract_mismatch")
-                return body["reminders"]
+                return body
         except urllib.error.HTTPError as exc:
             raise BatchUnavailable("batch_unavailable") from exc
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError) as exc:

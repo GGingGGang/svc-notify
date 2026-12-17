@@ -81,6 +81,24 @@ class PreflightClientTest(unittest.TestCase):
         self.assertEqual(request.get_header("Authorization"), "Bearer service-secret")
 
     @patch("app.batch.urllib.request.urlopen")
+    def test_upcoming_uses_authenticated_user_ledger_and_preserves_page(self, urlopen):
+        sid = "12345678-abcd-4321-abcd-0123456789ab"
+        owner = "12345678-abcd-4321-abcd-0123456789ac"
+        page = {"view": "upcoming", "user_id": owner, "schedule_id": sid, "has_more": False, "reminders": []}
+        urlopen.return_value = Response(page)
+        args = (owner, "2026-10-01T00:00:00.000Z", "2026-10-02T00:00:00.000Z", 15, sid)
+        self.assertEqual(BatchClient(self.settings).upcoming_reminders(*args), page)
+        request = urlopen.call_args.args[0]
+        self.assertIn(f"/internal/users/{owner}/reminders?", request.full_url)
+        self.assertIn("view=upcoming", request.full_url)
+        self.assertIn("schedule_id=" + sid, request.full_url)
+        self.assertIn("limit=15", request.full_url)
+        self.assertEqual(request.get_header("Authorization"), "Bearer service-secret")
+        with self.assertRaises(BatchUnavailable):
+            BatchClient(Settings()).upcoming_reminders(*args)
+        urlopen.assert_called_once()
+
+    @patch("app.batch.urllib.request.urlopen")
     def test_history_requires_scope_confirmation_even_for_empty_pages(self, urlopen):
         sid = "12345678-abcd-4321-abcd-0123456789ab"
         client = BatchClient(self.settings)
