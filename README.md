@@ -30,9 +30,21 @@ Python's `zoneinfo` uses the packaged `tzdata` fallback on systems without an IA
 
 Use a user bearer token for `GET /notifications?view=upcoming&days=30&limit=100`. Optionally add one `schedule_id` with the same UUID syntax as history. Omitted `days` and `limit` default to 30 and 100. Valid values are decimal integers without leading zeros, from 1 to 30 days and 1 to 100 rows. Empty, repeated or unknown parameters and combinations with `from` or `to` return 400. Omit both `view` and `days` for history.
 
-The server takes UTC time at millisecond precision and requests pending reminders from batch for `[from, to)`, spanning the requested number of 24-hour periods. Results are earliest first with dispatch ID as the tie breaker. The response contains `view`, `from`, `to`, account `timezone`, `has_more`, optional `schedule_id` and `notifications`. Each row contains `id` (equal to `dispatch_id`), `dispatch_id`, `schedule_id`, `channel` (push or email), `status` (pending), UTC `scheduled_at`, `is_test` (false) and `quiet_hours_match`. If `has_more` is true, narrow the window or filter by schedule.
+The server takes UTC time at millisecond precision and requests pending reminders from batch for `[from, to)`, spanning the requested number of 24-hour periods. Results are earliest first with dispatch ID as the tie breaker. The response contains `view`, `from`, `to`, account `timezone`, `has_more`, optional `schedule_id` and `notifications`. Each row contains `id` (equal to `dispatch_id`), `dispatch_id`, `schedule_id`, `channel` (`telegram` or legacy `push` and `email`), `status` (pending), UTC `scheduled_at`, `is_test` (false), `quiet_hours_match` and `delivery_hint`. If `has_more` is true, narrow the window or filter by schedule.
 
-The preview compares each scheduled instant in the account timezone with current quiet hours, including the start and excluding the end. Overnight intervals and daylight saving time changes use the local clock at each instant. Disabled quiet hours yield false. This is a read-only snapshot. It does not check delivery eligibility, enable channels, save data, send messages or guarantee delivery.
+The preview compares each scheduled instant in the account timezone with current quiet hours, including the start and excluding the end. Overnight intervals and daylight saving time changes use the local clock at each instant. Disabled quiet hours yield false. The independent boolean `quiet_hours_match` remains visible even if delivery is unavailable.
+
+The first applicable condition determines each `delivery_hint`.
+
+| Hint | Current condition |
+| --- | --- |
+| `channel_unavailable` | Legacy push/email reminder or Telegram unavailable |
+| `not_connected` | No connected, verified Telegram destination |
+| `no_consent` | Verified Telegram destination without consent |
+| `quiet_hours` | Verified and consented, with the scheduled time inside quiet hours |
+| `eligible` | Verified and consented, outside quiet hours |
+
+This read-only snapshot checks Telegram consent once per page when Telegram is available and the page includes a Telegram reminder. It never retrieves the destination, contacts Telegram, enables channels, writes data or initiates delivery. `eligible` does not guarantee delivery. Dispatch still checks the current schedule, account, channel and quiet hours when the reminder becomes due.
 
 The internal batch request uses `view=upcoming`, UTC `from` and `to`, `limit`, and the optional schedule filter. Notify checks the returned view, owner, filter, page size, ordering and row data before responding. Deploy batch before notify and the web client. Older batch responses or inconsistent pages return `503 upcoming_incomplete`. Account status and notification storage must be available even for an empty page.
 

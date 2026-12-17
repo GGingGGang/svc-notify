@@ -178,6 +178,16 @@ class NotifyService:
             end = start + timedelta(days=days)
             page = self.batch.upcoming_reminders(user_id, _wire_date(start), _wire_date(end), limit, schedule_id)
             rows = _upcoming_rows(page, user_id, schedule_id, start, end, limit, zone, quiet)
+            telegram_rows = [row for row in rows if row["channel"] == "telegram"]
+            if telegram_rows and self.telegram_available:
+                consent = self._store().verified_telegram_consent(user_id)
+                for row in telegram_rows:
+                    if consent is None:
+                        row["delivery_hint"] = "not_connected"
+                    elif not consent:
+                        row["delivery_hint"] = "no_consent"
+                    else:
+                        row["delivery_hint"] = "quiet_hours" if row["quiet_hours_match"] else "eligible"
         except (AuthenticationError, BatchUnavailable, ZoneInfoNotFoundError, KeyError, TypeError,
                 ValueError, OverflowError, OSError) as exc:
             raise ServiceError(503, "upcoming_incomplete") from exc
@@ -395,7 +405,8 @@ def _upcoming_rows(page: dict[str, Any], user_id: str, schedule_id: str | None, 
     seen = set()
     previous = None
     for item in page["reminders"]:
-        if (not isinstance(item, dict) or item.get("status") != "pending" or item.get("channel") not in {"push", "email"}
+        if (not isinstance(item, dict) or item.get("status") != "pending"
+                or item.get("channel") not in {"telegram", "push", "email"}
                 or item.get("user_id", user_id) != user_id or item.get("is_test", False) is not False
                 or not _UUID.fullmatch(item["schedule_id"]) or (schedule_id and item["schedule_id"] != schedule_id)
                 or not _UUID.fullmatch(item["dispatch_id"]) or item["dispatch_id"] in seen
@@ -411,7 +422,8 @@ def _upcoming_rows(page: dict[str, Any], user_id: str, schedule_id: str | None, 
         local_time = scheduled.astimezone(zone).strftime("%H:%M")
         rows.append({"id": dispatch, "dispatch_id": dispatch, "schedule_id": item["schedule_id"],
                      "channel": item["channel"], "status": "pending", "scheduled_at": _wire_date(scheduled),
-                     "is_test": False, "quiet_hours_match": quiet is not None and _in_quiet_hours(local_time, *quiet)})
+                     "is_test": False, "quiet_hours_match": quiet is not None and _in_quiet_hours(local_time, *quiet),
+                     "delivery_hint": "channel_unavailable"})
     return rows
 
 

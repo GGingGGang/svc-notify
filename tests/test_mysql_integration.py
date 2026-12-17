@@ -103,6 +103,22 @@ class MySQLStoreIntegrationTest(unittest.TestCase):
         self.store.delete_user(user_id, str(uuid.uuid4()))
         self.store.delete_user(other_user, str(uuid.uuid4()))
 
+    def test_preview_consent_tracks_verified_owner_revocation_and_disconnect(self):
+        owner, other = str(uuid.uuid4()), str(uuid.uuid4())
+        self.addCleanup(self.store.delete_user, owner, str(uuid.uuid4()))
+        token = hashlib.sha256(uuid.uuid4().bytes).digest()
+        channel = self.store.connect_telegram(owner, token, datetime.now(timezone.utc) + timedelta(minutes=5))
+        self.assertIsNone(self.store.verified_telegram_consent(owner))
+        self.assertTrue(self.store.verify_telegram_challenge(token, str(uuid.uuid4().int), uuid.uuid4().int % 10**12))
+        self.assertIs(self.store.verified_telegram_consent(owner), False)
+        self.assertTrue(self.store.set_consent(owner, channel, True))
+        self.assertIs(self.store.verified_telegram_consent(owner), True)
+        self.assertIsNone(self.store.verified_telegram_consent(other))
+        self.assertTrue(self.store.set_consent(owner, channel, False))
+        self.assertIs(self.store.verified_telegram_consent(owner), False)
+        self.assertTrue(self.store.disconnect(owner, channel))
+        self.assertIsNone(self.store.verified_telegram_consent(owner))
+
     def test_test_notification_in_progress_expires_to_unknown(self):
         user_id = str(uuid.uuid4())
         channel_id = str(uuid.uuid4())

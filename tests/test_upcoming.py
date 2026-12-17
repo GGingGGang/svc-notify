@@ -34,7 +34,7 @@ def page(*rows, **fields):
 @patch("app.service.datetime", Clock)
 class UpcomingTest(unittest.TestCase):
     def setUp(self):
-        self.store = Mock(available=True)
+        self.store = Mock(available=True, schema_ready=True)
         self.store.preferences_quiet.return_value = None
         self.batch = Mock()
         self.auth = Mock()
@@ -53,12 +53,54 @@ class UpcomingTest(unittest.TestCase):
         self.assertEqual(result, {
             "view": "upcoming", "from": "2026-11-01T02:00:00.123Z", "to": "2026-11-02T02:00:00.123Z",
             "has_more": True, "timezone": "America/New_York", "schedule_id": SID,
-            "notifications": [{**row(), "id": FIRST, "is_test": False, "quiet_hours_match": True},
+            "notifications": [{**row(), "id": FIRST, "is_test": False, "quiet_hours_match": True,
+                               "delivery_hint": "channel_unavailable"},
                               {**row("2026-11-01T12:00:00.000Z", SECOND, channel="email"),
-                               "id": SECOND, "is_test": False, "quiet_hours_match": False}]})
+                               "id": SECOND, "is_test": False, "quiet_hours_match": False,
+                               "delivery_hint": "channel_unavailable"}]})
         self.auth.account_status.assert_called_once_with(OWNER)
         self.store.preferences_quiet.assert_called_once_with(OWNER)
         self.assertEqual(len(self.store.method_calls), 1)
+        self.assertEqual(self.telegram.method_calls, [])
+
+    def test_telegram_hint_uses_one_owner_lookup_and_preserves_utc_quiet_boundaries(self):
+        self.telegram.configured = True
+        self.auth.account_status.return_value = {"active": True, "timezone": "UTC"}
+        self.store.preferences_quiet.return_value = ("02:00", "03:00")
+        self.batch.upcoming_reminders.return_value = page(
+            row(channel="telegram", delivery_hint="eligible", destination="private"),
+            row("2026-11-01T03:00:00Z", SECOND, channel="telegram"),
+            row("2026-11-02T02:00:00.122Z", OWNER, channel="email"), schedule_id=SID)
+        for consent, hints in [(None, ["not_connected"] * 2), (False, ["no_consent"] * 2),
+                               (True, ["quiet_hours", "eligible"])]:
+            with self.subTest(consent=consent):
+                self.store.verified_telegram_consent.reset_mock()
+                self.store.verified_telegram_consent.return_value = consent
+                result = self.service.history(OWNER, {**QUERY, "days": ["1"], "schedule_id": [SID]})
+                rows = result["notifications"]
+                self.assertEqual([r["delivery_hint"] for r in rows], hints + ["channel_unavailable"])
+                self.assertEqual([r["quiet_hours_match"] for r in rows], [True, False, True])
+                self.assertEqual(rows[0], {**row(channel="telegram"), "id": FIRST, "is_test": False,
+                                           "quiet_hours_match": True, "delivery_hint": hints[0]})
+                self.store.verified_telegram_consent.assert_called_once_with(OWNER)
+        self.store.active_channel.assert_not_called()
+        self.store.list_channels.assert_not_called()
+        self.assertEqual(self.telegram.method_calls, [])
+
+    def test_no_channel_lookup_for_empty_legacy_or_disabled_preview(self):
+        self.store.preferences_quiet.return_value = ("22:00", "07:00")
+        for configured, ready, response in [(True, True, page()), (True, True, page(row())),
+                                             (False, True, page(row(channel="telegram"))),
+                                             (True, False, page(row(channel="telegram")))]:
+            self.telegram.configured = configured
+            self.store.schema_ready = ready
+            self.batch.upcoming_reminders.return_value = response
+            rows = self.service.history(OWNER, QUERY)["notifications"]
+            self.assertEqual(len(rows), len(response["reminders"]))
+            for item in rows:
+                self.assertEqual(item["delivery_hint"], "channel_unavailable")
+                self.assertTrue(item["quiet_hours_match"])
+        self.store.verified_telegram_consent.assert_not_called()
         self.assertEqual(self.telegram.method_calls, [])
 
     def test_dst_repeated_local_hour_and_disabled_quiet_hours(self):

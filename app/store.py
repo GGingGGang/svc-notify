@@ -327,6 +327,18 @@ class Store:
                  "is_test": bool(row["is_test"]),
                  **({"schedule_id": row["schedule_id"]} if schedule_id is not None else {})} for row in rows]
 
+    def verified_telegram_consent(self, user_id: str) -> bool | None:
+        """Return None without a verified destination. Preview never retrieves the destination."""
+        with self.connect() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT consent_at IS NOT NULL AS consent FROM notify_channels "
+                "WHERE user_id=%s AND channel='telegram' AND disconnected_at IS NULL "
+                "AND verified_at IS NOT NULL AND destination_ciphertext IS NOT NULL",
+                (user_id,),
+            )
+            row = cursor.fetchone()
+        return None if row is None else bool(row["consent"])
+
     def active_channel(self, user_id: str) -> dict[str, Any] | None:
         with self.connect() as conn, conn.cursor() as cursor:
             cursor.execute(
