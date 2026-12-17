@@ -1,10 +1,14 @@
 import json
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
+from app.batch import BatchClient
 from app.config import Settings
 from app.metrics import Metrics
 from app.server import build_server
@@ -79,6 +83,7 @@ class ServerTest(unittest.TestCase):
         owner = "12345678-1234-1234-1234-123456789abc"
         notify = self.server.notify
         notify.auth.user_id = Mock(return_value=owner)
+        notify.settings = Settings(internal_service_token="test-only")
         notify.auth.account_status = Mock(return_value={"active": True, "timezone": "UTC"})
         notify.store = Mock(available=True)
         notify.store.preferences_quiet.return_value = None
@@ -94,6 +99,70 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(body["view"], "upcoming")
             self.assertNotIn("user_id", body)
             self.assertEqual(body["notifications"], [])
+            self.assertIsNone(body["next_cursor"])
+
+    def test_upcoming_cursor_roundtrip_through_loopback_batch(self):
+        owner = "12345678-1234-1234-1234-123456789abc"
+        sid = "12345678-1234-1234-1234-123456789def"
+        first = "12345678-1234-1234-1234-000000000001"
+        second = "12345678-1234-1234-1234-000000000002"
+        at = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
+        requests = []
+
+        class Ledger(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                parts = urlsplit(self.path)
+                params = parse_qs(parts.query)
+                requests.append((parts.path, params, self.headers.get("Authorization")))
+                more = "after_at" not in params
+                body = {"view": "upcoming", "user_id": owner, "has_more": more, "reminders": [
+                    {"dispatch_id": first if more else second, "schedule_id": sid, "channel": "telegram",
+                     "status": "pending", "scheduled_at": at + "Z"}]}
+                if not more:
+                    body.update(after_at=at + "Z", after_dispatch_id=first)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+
+        ledger = ThreadingHTTPServer(("127.0.0.1", 0), Ledger)
+        thread = threading.Thread(target=ledger.serve_forever)
+        thread.start()
+        self.addCleanup(ledger.server_close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(ledger.shutdown)
+        notify = self.server.notify
+        notify.settings = Settings(internal_service_token="test-only", batch_url=f"http://127.0.0.1:{ledger.server_port}")
+        notify.batch = BatchClient(notify.settings)
+        notify.auth.user_id = Mock(return_value=owner)
+        notify.auth.account_status = Mock(return_value={"active": True, "timezone": "UTC"})
+        notify.store = Mock(available=True)
+        notify.store.preferences_quiet.return_value = None
+        url = self.base_url + "/notifications?view=upcoming&limit=1"
+        headers = {"Authorization": "Bearer test"}
+        with urlopen(Request(url, headers=headers), timeout=5) as response:
+            token = json.load(response)["next_cursor"]
+        with urlopen(Request(url + "&cursor=" + token, headers=headers), timeout=5) as response:
+            last = json.load(response)
+        self.assertEqual(last["notifications"][0]["id"], second)
+        self.assertIsNone(last["next_cursor"])
+        for bad in ("/notifications?cursor=", "/notifications?cursor=" + token,
+                    "/notifications?view=upcoming&cursor=&cursor=" + token):
+            with self.assertRaises(HTTPError) as caught:
+                urlopen(Request(self.base_url + bad, headers=headers), timeout=5)
+            self.assertEqual(caught.exception.code, 400)
+            self.assertEqual(json.load(caught.exception), {"error": "invalid_cursor"})
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn("after_at", requests[0][1])
+        self.assertNotIn("after_dispatch_id", requests[0][1])
+        path, params, auth = requests[1]
+        self.assertEqual(path, f"/internal/users/{owner}/reminders")
+        self.assertEqual(auth, "Bearer test-only")
+        self.assertEqual(params["after_at"], [at + ".000Z"])
+        self.assertEqual(params["after_dispatch_id"], [first])
+        self.assertNotIn("cursor", params)
 
     def test_healthz_continues_incoming_trace_context(self) -> None:
         with patch("app.server.trace.get_tracer") as get_tracer, patch(

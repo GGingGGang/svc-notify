@@ -16,6 +16,7 @@ from app.config import Settings
 from app.core import CoreClient, CoreUnavailable
 from app.store import Store
 from app.telegram import DeliveryResult, TelegramAdapter
+from app.upcoming_cursor import UpcomingCursor
 
 
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -120,6 +121,9 @@ class NotifyService:
         return {"quiet_hours": quiet, "timezone": status["timezone"]}
 
     def history(self, user_id: str, query: dict[str, list[str]]) -> dict[str, Any]:
+        if "cursor" in query and (query.get("view") != ["upcoming"] or len(query["cursor"]) != 1
+                                  or not query["cursor"][0]):
+            raise ServiceError(400, "invalid_cursor")
         schedule_id = None
         if "schedule_id" in query:
             values = query["schedule_id"]
@@ -159,12 +163,27 @@ class NotifyService:
         return {"notifications": notifications}
 
     def _upcoming(self, user_id: str, query: dict[str, list[str]], schedule_id: str | None) -> dict[str, Any]:
-        if query.get("view") != ["upcoming"] or set(query) - {"view", "days", "limit", "schedule_id"}:
+        if query.get("view") != ["upcoming"] or set(query) - {"view", "days", "limit", "schedule_id", "cursor"}:
             raise ServiceError(400, "invalid_upcoming_query")
         days = _positive_param(query, "days", 30)
         limit = _positive_param(query, "limit", 100)
         if not _UUID.fullmatch(user_id):
             raise ServiceError(401, "unauthorized")
+        if not self.settings.internal_service_token.strip():
+            raise ServiceError(503, "upcoming_incomplete")
+        cursor = UpcomingCursor(self.settings.internal_service_token, user_id, schedule_id, days, limit)
+        now = datetime.now(timezone.utc)
+        now = now.replace(microsecond=now.microsecond // 1000 * 1000)
+        start = now
+        after = None
+        if "cursor" in query:
+            try:
+                start, scheduled, dispatch = cursor.resume(query["cursor"][0], now)
+            except (ValueError, OverflowError) as exc:
+                raise ServiceError(400, "invalid_cursor") from exc
+            if scheduled >= now:
+                after = (_wire_date(scheduled), dispatch)
+        end = start + timedelta(days=days)
         try:
             account = self.auth.account_status(user_id)
             if account.get("active") is False:
@@ -173,11 +192,10 @@ class NotifyService:
                 raise ValueError("invalid account")
             zone = ZoneInfo(account["timezone"])
             quiet = self._store().preferences_quiet(user_id)
-            now = datetime.now(timezone.utc)
-            start = now.replace(microsecond=now.microsecond // 1000 * 1000)
-            end = start + timedelta(days=days)
-            page = self.batch.upcoming_reminders(user_id, _wire_date(start), _wire_date(end), limit, schedule_id)
-            rows = _upcoming_rows(page, user_id, schedule_id, start, end, limit, zone, quiet)
+            # Keep the public window fixed, but skip reminders already past when resuming.
+            page = self.batch.upcoming_reminders(user_id, _wire_date(now), _wire_date(end), limit, schedule_id,
+                                                 after=after)
+            rows = _upcoming_rows(page, user_id, schedule_id, now, end, limit, zone, quiet, after)
             telegram_rows = [row for row in rows if row["channel"] == "telegram"]
             if telegram_rows and self.telegram_available:
                 consent = self._store().verified_telegram_consent(user_id)
@@ -191,7 +209,10 @@ class NotifyService:
         except (AuthenticationError, BatchUnavailable, ZoneInfoNotFoundError, KeyError, TypeError,
                 ValueError, OverflowError, OSError) as exc:
             raise ServiceError(503, "upcoming_incomplete") from exc
-        result = {"view": "upcoming", "from": _wire_date(start), "to": _wire_date(end),
+        next_cursor = None
+        if page["has_more"]:
+            next_cursor = cursor.issue(start, _parse_date(rows[-1]["scheduled_at"]), rows[-1]["dispatch_id"])
+        result = {"view": "upcoming", "from": _wire_date(start), "to": _wire_date(end), "next_cursor": next_cursor,
                   "timezone": zone.key, "has_more": page["has_more"], "notifications": rows}
         if schedule_id is not None:
             result["schedule_id"] = schedule_id
@@ -394,8 +415,15 @@ def _positive_param(query: dict[str, list[str]], name: str, maximum: int) -> int
     return int(values[0])
 
 
+def _upcoming_time(value: str) -> datetime:
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?Z", value):
+        raise ValueError("invalid upcoming time")
+    return _parse_date(value)
+
+
 def _upcoming_rows(page: dict[str, Any], user_id: str, schedule_id: str | None, start: datetime,
-                   end: datetime, limit: int, zone: ZoneInfo, quiet: tuple[str, str] | None) -> list[dict[str, Any]]:
+                   end: datetime, limit: int, zone: ZoneInfo, quiet: tuple[str, str] | None,
+                   after: tuple[str, str] | None) -> list[dict[str, Any]]:
     if (not isinstance(page, dict) or page.get("view") != "upcoming" or page.get("user_id") != user_id
             or ("schedule_id" in page) != (schedule_id is not None) or page.get("schedule_id") != schedule_id
             or not isinstance(page.get("has_more"), bool) or not isinstance(page.get("reminders"), list)
@@ -404,16 +432,22 @@ def _upcoming_rows(page: dict[str, Any], user_id: str, schedule_id: str | None, 
     rows = []
     seen = set()
     previous = None
+    if after is not None:
+        echoed = _upcoming_time(page["after_at"])
+        if (_wire_date(echoed), page["after_dispatch_id"]) != after:
+            raise ValueError("invalid upcoming position")
+        previous = (echoed, after[1])
+        seen.add(after[1])
+    elif "after_at" in page or "after_dispatch_id" in page:
+        raise ValueError("unexpected upcoming position")
     for item in page["reminders"]:
         if (not isinstance(item, dict) or item.get("status") != "pending"
                 or item.get("channel") not in {"telegram", "push", "email"}
                 or item.get("user_id", user_id) != user_id or item.get("is_test", False) is not False
                 or not _UUID.fullmatch(item["schedule_id"]) or (schedule_id and item["schedule_id"] != schedule_id)
-                or not _UUID.fullmatch(item["dispatch_id"]) or item["dispatch_id"] in seen
-                or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?Z",
-                                    item["scheduled_at"])):
+                or not _UUID.fullmatch(item["dispatch_id"]) or item["dispatch_id"] in seen):
             raise ValueError("invalid upcoming row")
-        scheduled = _parse_date(item["scheduled_at"])
+        scheduled = _upcoming_time(item["scheduled_at"])
         dispatch = item["dispatch_id"]
         if not start <= scheduled < end or (previous is not None and (scheduled, dispatch) <= previous):
             raise ValueError("invalid upcoming order or time")

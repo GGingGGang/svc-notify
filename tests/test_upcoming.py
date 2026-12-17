@@ -40,7 +40,8 @@ class UpcomingTest(unittest.TestCase):
         self.auth = Mock()
         self.auth.account_status.return_value = {"active": True, "timezone": "America/New_York"}
         self.telegram = Mock(configured=False)
-        self.service = NotifyService(Settings(), self.store, self.auth, telegram=self.telegram, batch=self.batch)
+        self.service = NotifyService(Settings(internal_service_token="test-only"), self.store, self.auth,
+                                     telegram=self.telegram, batch=self.batch)
 
     def test_scoped_preview_is_read_only_minimal_and_checks_local_boundaries(self):
         self.store.preferences_quiet.return_value = ("22:00", "07:00")
@@ -49,7 +50,8 @@ class UpcomingTest(unittest.TestCase):
             row("2026-11-01T12:00:00Z", SECOND, channel="email"), schedule_id=SID, has_more=True)
         result = self.service.history(OWNER, {**QUERY, "days": ["1"], "limit": ["2"], "schedule_id": [SID.upper()]})
         self.batch.upcoming_reminders.assert_called_once_with(
-            OWNER, "2026-11-01T02:00:00.123Z", "2026-11-02T02:00:00.123Z", 2, SID)
+            OWNER, "2026-11-01T02:00:00.123Z", "2026-11-02T02:00:00.123Z", 2, SID, after=None)
+        self.assertRegex(result.pop("next_cursor"), r"^[A-Za-z0-9_-]{1,512}$")
         self.assertEqual(result, {
             "view": "upcoming", "from": "2026-11-01T02:00:00.123Z", "to": "2026-11-02T02:00:00.123Z",
             "has_more": True, "timezone": "America/New_York", "schedule_id": SID,
@@ -112,7 +114,96 @@ class UpcomingTest(unittest.TestCase):
             self.assertEqual([item["quiet_hours_match"] for item in result["notifications"]], [expected, expected])
             self.assertNotIn("schedule_id", result)
             self.batch.upcoming_reminders.assert_called_with(
-                OWNER, "2026-11-01T02:00:00.123Z", "2026-12-01T02:00:00.123Z", 100, None)
+                OWNER, "2026-11-01T02:00:00.123Z", "2026-12-01T02:00:00.123Z", 100, None, after=None)
+
+    def test_scoped_cursor_preserves_window_and_advances_equal_time_dispatches(self):
+        query = {**QUERY, "limit": ["1"], "schedule_id": [SID]}
+        at = "2026-11-01T03:00:00Z"
+        self.batch.upcoming_reminders.return_value = page(row(at), schedule_id=SID, has_more=True)
+        first = self.service.history(OWNER, query)
+        self.batch.upcoming_reminders.return_value = page(row(at, SECOND), schedule_id=SID,
+                                                         after_at=at, after_dispatch_id=FIRST)
+        with patch.object(Clock, "now", return_value=Clock.now() + timedelta(minutes=10)):
+            last = self.service.history(OWNER, {**query, "cursor": [first["next_cursor"]]})
+        self.batch.upcoming_reminders.assert_called_with(
+            OWNER, "2026-11-01T02:10:00.123Z", first["to"], 1, SID, after=("2026-11-01T03:00:00.000Z", FIRST))
+        for field in ("from", "to", "schedule_id"):
+            self.assertEqual(last[field], first[field])
+        self.assertEqual(last["notifications"][0]["id"], SECOND)
+        self.assertFalse(last["has_more"])
+        self.assertIsNone(last["next_cursor"])
+
+    def test_default_limit_resumes_at_101st_reminder_without_losing_ties(self):
+        reminders = [row(dispatch=f"12345678-1234-1234-1234-{i:012d}") for i in range(1, 102)]
+        self.batch.upcoming_reminders.return_value = page(*reminders[:100], has_more=True)
+        first = self.service.history(OWNER, QUERY)
+        self.assertEqual(len(first["notifications"]), 100)
+        self.batch.upcoming_reminders.return_value = page(
+            reminders[-1], after_at=reminders[99]["scheduled_at"], after_dispatch_id=reminders[99]["dispatch_id"])
+        last = self.service.history(OWNER, {**QUERY, "cursor": [first["next_cursor"]]})
+        self.assertEqual([r["dispatch_id"] for r in first["notifications"] + last["notifications"]],
+                         [r["dispatch_id"] for r in reminders])
+        self.assertIsNone(last["next_cursor"])
+
+    def test_past_position_advances_lower_bound_without_extending_cursor_expiry(self):
+        query = {**QUERY, "limit": ["1"]}
+        self.batch.upcoming_reminders.return_value = page(row(), has_more=True)
+        first = self.service.history(OWNER, query)
+        query["cursor"] = [first["next_cursor"]]
+        with patch.object(Clock, "now", return_value=Clock.now() + timedelta(minutes=14)):
+            with self.assertRaises(ServiceError) as caught:
+                self.service.history(OWNER, query)
+            self.assertEqual(caught.exception.status, 503)
+            self.batch.upcoming_reminders.return_value = page(row("2026-11-01T02:14:00.123Z", SECOND), has_more=True)
+            second = self.service.history(OWNER, query)
+            self.batch.upcoming_reminders.assert_called_with(
+                OWNER, "2026-11-01T02:14:00.123Z", first["to"], 1, None, after=None)
+        query["cursor"] = [second["next_cursor"]]
+        with patch.object(Clock, "now", return_value=Clock.now() + timedelta(minutes=15)):
+            with self.assertRaises(ServiceError) as caught:
+                self.service.history(OWNER, query)
+        self.assertEqual((caught.exception.status, caught.exception.code), (400, "invalid_cursor"))
+
+    def test_cursor_rejects_tampering_scope_changes_and_legacy_history(self):
+        self.batch.upcoming_reminders.return_value = page(row(), has_more=True)
+        query = {**QUERY, "limit": ["1"]}
+        token = self.service.history(OWNER, query)["next_cursor"]
+        self.batch.reset_mock()
+        self.auth.reset_mock()
+        self.assertNotIn(OWNER, token)
+        self.assertNotIn("test-only", token)
+        changed = token[:64] + ("A" if token[64] != "A" else "B") + token[65:]
+        bad = [(OWNER, {**query, "cursor": values}) for values in (
+            [""], [token, token], ["x" * 513], [token + "="], [changed], [token[::-1]])]
+        resumed = {**query, "cursor": [token]}
+        bad.extend([(SID, resumed), (OWNER, {**resumed, "schedule_id": [SID]}),
+                    (OWNER, {**resumed, "days": ["29"]}), (OWNER, {**resumed, "limit": ["2"]}),
+                    (OWNER, {"cursor": [token]})])
+        for user, params in bad:
+            with self.subTest(user=user, params=params), self.assertRaises(ServiceError) as caught:
+                self.service.history(user, params)
+            self.assertEqual((caught.exception.status, caught.exception.code), (400, "invalid_cursor"))
+        self.assertEqual(self.batch.method_calls, [])
+        self.assertEqual(self.auth.method_calls, [])
+        self.service.settings = Settings()
+        with self.assertRaises(ServiceError) as caught:
+            self.service.history(OWNER, QUERY)
+        self.assertEqual(caught.exception.status, 503)
+
+    def test_cursor_requires_matching_echo_and_strict_forward_order(self):
+        query = {**QUERY, "limit": ["1"]}
+        at = "2026-11-01T04:00:00Z"
+        self.batch.upcoming_reminders.return_value = page(row(at, SECOND), has_more=True)
+        query["cursor"] = [self.service.history(OWNER, query)["next_cursor"]]
+        echo = {"after_at": at, "after_dispatch_id": SECOND}
+        for bad in (page(), page(after_at=at), page(after_at=at, after_dispatch_id=FIRST),
+                    page(after_at="2026-11-01T04:00:00.001Z", after_dispatch_id=SECOND),
+                    page(row(at), **echo), page(row(at, SECOND), **echo), page(row(), **echo),
+                    page(user_id=SID, **echo)):
+            self.batch.upcoming_reminders.return_value = bad
+            with self.subTest(page=bad), self.assertRaises(ServiceError) as caught:
+                self.service.history(OWNER, query)
+            self.assertEqual((caught.exception.status, caught.exception.code), (503, "upcoming_incomplete"))
 
     def test_invalid_query_never_fetches(self):
         for key, values in {"days": ["", "0", "31", "+1", "1.0", "01"],

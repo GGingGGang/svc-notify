@@ -49,17 +49,19 @@ class BatchClient:
         return body["reminders"]
 
     def upcoming_reminders(self, user_id: str, from_at: str, to_at: str, limit: int,
-                           schedule_id: str | None) -> dict[str, Any]:
-        return self._reminders(user_id, from_at, to_at, limit, schedule_id, upcoming=True)
+                           schedule_id: str | None, *, after: tuple[str, str] | None = None) -> dict[str, Any]:
+        return self._reminders(user_id, from_at, to_at, limit, schedule_id, upcoming=True, after=after)
 
     def _reminders(self, user_id: str, from_at: str, to_at: str, limit: int, schedule_id: str | None,
-                   *, upcoming: bool) -> dict[str, Any]:
+                   *, upcoming: bool, after: tuple[str, str] | None = None) -> dict[str, Any]:
         if not self.settings.internal_service_token:
             raise BatchUnavailable("batch_unavailable")
         user = urllib.parse.quote(str(user_id), safe="")
         params = {"from": from_at, "to": to_at, "limit": str(limit)}
         if upcoming:
             params["view"] = "upcoming"
+            if after is not None:
+                params["after_at"], params["after_dispatch_id"] = after
         if schedule_id is not None:
             params["schedule_id"] = schedule_id
         query = urllib.parse.urlencode(params)

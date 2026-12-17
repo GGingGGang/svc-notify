@@ -148,7 +148,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             legacy = not any(key in {"view", "days"} for key, _ in params)
             query: dict[str, list[str]] = {}
             for key, value in params:
-                if value or key == "schedule_id" or not legacy:
+                if value or key in {"schedule_id", "cursor"} or not legacy:
                     query.setdefault(key, []).append(value)
             self._json(HTTPStatus.OK, self.server.notify.history(user_id, query))
         elif path.startswith("/channels/") and path.endswith("/consent") and method == "PATCH":
