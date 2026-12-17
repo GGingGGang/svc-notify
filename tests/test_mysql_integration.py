@@ -17,6 +17,7 @@ class MySQLStoreIntegrationTest(unittest.TestCase):
     def setUpClass(cls):
         cls.store = Store(Settings(
             mysql_host=os.getenv("MYSQL_HOST", "127.0.0.1"),
+            mysql_port=int(os.getenv("MYSQL_PORT", "3306")),
             mysql_user=os.getenv("MYSQL_USER", "root"),
             mysql_password=os.getenv("MYSQL_PASSWORD", "test"),
             mysql_database=os.getenv("MYSQL_DATABASE", "notify"),

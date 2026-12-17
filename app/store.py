@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
 import json
@@ -14,7 +13,11 @@ from typing import Any
 import pymysql
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from app.config import Settings
+from app.config import Settings, decode_encryption_key
+
+
+class SchemaMismatch(RuntimeError):
+    pass
 
 
 def _utc_naive(value: datetime | None = None) -> datetime:
@@ -32,25 +35,27 @@ class Store:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.schema_ready = False
-        try:
-            key = base64.urlsafe_b64decode(settings.encryption_key + "=" * (-len(settings.encryption_key) % 4))
-        except Exception as exc:
-            raise ValueError("NOTIFY_ENCRYPTION_KEY must be URL-safe base64") from exc
-        if len(key) != 32:
-            raise ValueError("NOTIFY_ENCRYPTION_KEY must encode exactly 32 bytes")
+        settings.validate_database()
+        key = decode_encryption_key(settings.encryption_key)
         self._aes = AESGCM(key)
         self._fingerprint_key = hashlib.sha256(key + b"notify-destination-fingerprint").digest()
 
     @property
     def available(self) -> bool:
-        return bool(self.settings.mysql_host and self.settings.mysql_user and self.settings.mysql_password and self.settings.encryption_key)
+        return not self.settings.missing_storage_keys()
 
     def connect(self):
         if not self.available:
             raise RuntimeError("notification storage is not configured")
-        context = ssl.create_default_context() if self.settings.mysql_tls_mode == "required" else None
+        context = None
+        if self.settings.mysql_tls_mode == "required":
+            try:
+                context = ssl.create_default_context(cafile=self.settings.mysql_tls_ca_file or None)
+            except (OSError, ValueError):
+                raise ssl.SSLError("MySQL trust configuration unavailable") from None
         connection = pymysql.connect(
             host=self.settings.mysql_host,
+            port=self.settings.mysql_port,
             user=self.settings.mysql_user,
             password=self.settings.mysql_password,
             database=self.settings.mysql_database,
@@ -61,14 +66,26 @@ class Store:
             read_timeout=5,
             write_timeout=5,
             ssl=context,
+            ssl_disabled=context is None,
         )
-        with connection.cursor() as cursor:
-            cursor.execute("SET time_zone = '+00:00'")
+        try:
+            with connection.cursor() as cursor:
+                if context is not None:
+                    cursor.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+                    if not (cursor.fetchone() or {}).get("Value"):
+                        raise ssl.SSLError("MySQL TLS session required")
+                cursor.execute("SET time_zone = '+00:00'")
+        except Exception:
+            connection.close()
+            raise
         return connection
 
     def ensure_schema(self) -> None:
         with self.connect() as conn:
             with conn.cursor() as cursor:
+                cursor.execute("SELECT DATABASE() AS selected_schema")
+                if (cursor.fetchone() or {}).get("selected_schema") != self.settings.mysql_database:
+                    raise SchemaMismatch("unexpected selected schema")
                 cursor.execute("CREATE TABLE IF NOT EXISTS notify_schema_version (version INT NOT NULL PRIMARY KEY)")
                 # The packaged migration is idempotent; replay it to apply additive
                 # CREATE TABLE IF NOT EXISTS additions to already initialized stores.

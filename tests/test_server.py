@@ -271,6 +271,24 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(body, {"status": "not_ready", "database": "unavailable",
                                 "events": "unavailable", "delivery": "disabled"})
 
+    def test_readyz_needs_both_database_and_events_independently_of_telegram(self):
+        store = Mock(available=True, schema_ready=True)
+        self.server.notify.store = store
+        self.server.nats_worker = Mock(connected=True)
+        url = self.base_url + "/readyz"
+        with urlopen(url, timeout=5) as response:
+            self.assertEqual(json.load(response), {"status": "ready", "database": "ready",
+                                                   "events": "ready", "delivery": "disabled"})
+        for database, events in ((True, False), (False, True)):
+            self.server.nats_worker.connected = events
+            store.ping.side_effect = None if database else OSError("sensitive-host.invalid")
+            with self.assertRaises(HTTPError) as caught:
+                urlopen(url, timeout=5)
+            self.assertEqual(caught.exception.code, 503)
+            self.assertEqual(json.load(caught.exception), {
+                "status": "not_ready", "database": "ready" if database else "unavailable",
+                "events": "ready" if events else "unavailable", "delivery": "disabled"})
+
     def test_metrics(self) -> None:
         self.metrics.mark_ready(True)
 

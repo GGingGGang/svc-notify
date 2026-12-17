@@ -3,16 +3,16 @@ from __future__ import annotations
 import json
 import logging
 import signal
+import ssl
 import sys
 import threading
 from datetime import datetime, timezone
 
-from app.config import Settings
-from app.config import load_settings
+from app.config import ConfigurationError, Settings, decode_encryption_key, load_settings
 from app.metrics import Metrics
 from app.server import build_server
 from app.service import NotifyService
-from app.store import Store
+from app.store import SchemaMismatch, Store
 from app.tracing import configure_tracing, shutdown_tracing
 from app.nats_worker import NatsWorker
 
@@ -30,7 +30,11 @@ class JsonFormatter(logging.Formatter):
 def main() -> None:
     logging.basicConfig(level=logging.INFO, handlers=[logging.StreamHandler(sys.stdout)])
     logging.getLogger().handlers[0].setFormatter(JsonFormatter())
-    settings = load_settings()
+    try:
+        settings = load_settings()
+    except ConfigurationError as exc:
+        logging.error("configuration invalid (%s)", exc)
+        raise SystemExit(1) from None
     shutdown_requested = threading.Event()
 
     def request_shutdown(signum: int, _frame: object) -> None:
@@ -43,26 +47,74 @@ def main() -> None:
     run_service(settings, shutdown_requested)
 
 
+def _database_failure(exc: Exception) -> str:
+    code = exc.args[0] if exc.args and isinstance(exc.args[0], int) else None
+    if isinstance(exc, SchemaMismatch):
+        return "schema_mismatch"
+    if code in {2026, 3159} or any(isinstance(error, ssl.SSLError) for error in (
+            exc, getattr(exc, "original_exception", None), exc.__cause__, exc.__context__)):
+        return "tls"
+    if code in {1045, 1698, 2059, 2061}:
+        return "authentication"
+    if code in {1044, 1142, 1143, 1227}:
+        return "permissions"
+    if code == 1049:
+        return "schema_missing"
+    if code in {2002, 2003, 2005, 2006, 2013} or isinstance(exc, OSError):
+        return "connection"
+    return "schema_initialization"
+
+
+def _configured_store(settings: Settings) -> Store | None:
+    missing = settings.missing_storage_keys()
+    if missing:
+        logging.warning("database unavailable, missing %s", ", ".join(missing))
+    if settings.encryption_key.strip():
+        try:
+            decode_encryption_key(settings.encryption_key)
+        except ValueError:
+            logging.warning("database unavailable, invalid NOTIFY_ENCRYPTION_KEY (expected 32 bytes URL-safe base64)")
+            return None
+    if missing:
+        return None
+    try:
+        return Store(settings)
+    except Exception:
+        logging.warning("database unavailable (storage_initialization)")
+        return None
+
+
+def _log_event_setup(settings: Settings, store: Store | None) -> None:
+    missing = [key for key, value in (("NATS_URL", settings.nats_url),
+                                      ("INTERNAL_SERVICE_TOKEN", settings.internal_service_token)) if not value.strip()]
+    if missing:
+        logging.warning("NATS unavailable, missing %s", ", ".join(missing))
+    elif not store or not store.schema_ready:
+        logging.warning("NATS waiting for database readiness")
+    else:
+        logging.info("NATS connecting")
+
+
 def run_service(settings: Settings, shutdown_requested: threading.Event) -> None:
     tracer_provider = configure_tracing(settings.service_name, settings.app_version)
     metrics = Metrics()
-    store = None
+    store = _configured_store(settings)
     schema_retry_thread = None
-    if settings.mysql_host and settings.mysql_user and settings.mysql_password and settings.encryption_key:
+    if store is not None:
         try:
-            store = Store(settings)
             store.ensure_schema()
+            logging.info("database schema ready")
         except Exception as exc:
-            logging.warning("notification storage unavailable (%s)", type(exc).__name__)
-            if store is not None:
-                schema_retry_thread = threading.Thread(
-                    target=_retry_schema, args=(shutdown_requested, store),
-                    name="notify-schema-retry", daemon=True,
-                )
-                schema_retry_thread.start()
+            logging.warning("database unavailable (%s)", _database_failure(exc))
+            schema_retry_thread = threading.Thread(
+                target=_retry_schema, args=(shutdown_requested, store),
+                name="notify-schema-retry", daemon=True,
+            )
+            schema_retry_thread.start()
     service = NotifyService(settings, store=store)
     service.metrics = metrics
     worker = NatsWorker(settings, service, store) if store else None
+    _log_event_setup(settings, store)
     if worker:
         worker.start()
     cleanup_thread = threading.Thread(target=_run_retention, args=(shutdown_requested, store),
@@ -73,7 +125,7 @@ def run_service(settings: Settings, shutdown_requested: threading.Event) -> None
     server_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.5}, name="http-server")
 
     metrics.mark_ready(True)
-    logging.info("%s %s listening on :%s", settings.service_name, settings.app_version, settings.http_port)
+    logging.info("notification HTTP server listening")
     server_thread.start()
     try:
         shutdown_requested.wait()
@@ -101,11 +153,16 @@ def _run_retention(shutdown_requested: threading.Event, store: Store | None) -> 
 
 
 def _retry_schema(shutdown_requested: threading.Event, store: Store, retry_seconds: float = 2) -> None:
+    previous = None
     while not shutdown_requested.is_set() and not store.schema_ready:
         try:
             store.ensure_schema()
+            logging.info("database schema ready after retry")
         except Exception as exc:
-            logging.warning("notification schema setup retry failed (%s)", type(exc).__name__)
+            reason = _database_failure(exc)
+            if reason != previous:
+                logging.warning("database schema retry failed (%s)", reason)
+                previous = reason
             shutdown_requested.wait(retry_seconds)
 
 

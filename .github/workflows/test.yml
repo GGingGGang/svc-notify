@@ -22,8 +22,7 @@ jobs:
           --health-retries=20
     env:
       MYSQL_HOST: 127.0.0.1
-      MYSQL_USER: root
-      MYSQL_PASSWORD: test
+      MYSQL_USER: notify_ci
       MYSQL_DATABASE: notify
       NOTIFY_MYSQL_TEST: "1"
       NATS_URL: nats://127.0.0.1:4222
@@ -35,6 +34,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - name: Exercise schema creation with the notify grants
+        run: |
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          docker exec -i "${{ job.services.mysql.id }}" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot' <<SQL
+          CREATE USER 'notify_ci'@'%' IDENTIFIED BY '$password';
+          GRANT CREATE, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON notify.* TO 'notify_ci'@'%';
+          SQL
+          echo "MYSQL_PASSWORD=$password" >> "$GITHUB_ENV"
       - run: docker run -d --name notify-nats -p 4222:4222 -p 8222:8222 nats:2.10-alpine -js -m 8222
       - run: for i in $(seq 1 30); do if curl -fsS http://127.0.0.1:8222/healthz; then exit 0; fi; sleep 1; done; exit 1
       - run: python -m pip install -e .

@@ -2,6 +2,12 @@
 
 Notification service for verified Telegram channels and reminder dispatch. With no MySQL, encryption key, NATS, or Telegram credentials configured, the process still serves `/healthz`, reports `/readyz` as unavailable, and reports Telegram delivery as disabled through `/capabilities`. It does not send messages in that state.
 
+## Planned 2026.12.18.1
+
+This release accepts the shared `DB_*` settings, diagnoses database and event readiness separately, and adds paginated history and quiet hours previews. Keep the same encryption key across upgrades. The new views require the matching batch APIs. During a rolling upgrade, notify returns a retryable 503 if the ledger cannot be verified.
+
+## Local development
+
 Run with Python 3.13+:
 
 ```bash
@@ -16,7 +22,31 @@ The user API is mounted at `/v1/notify` by the gateway (the service also accepts
 - `GET /notifications` returns the caller's merged 30-day history of scheduled reminders and notify attempts, bounded to 100 rows. It uses batch's user-scoped reminder ledger plus notify provider/test records; if batch history is unavailable, it returns `503 history_incomplete` rather than an empty partial history. `POST /notifications/test` requires an `Idempotency-Key` and is rate-limited to one request per channel per minute.
 - `GET /capabilities` reports configured provider availability. `GET /healthz`, `/readyz`, and `/metrics` are service endpoints.
 
-Runtime configuration: `MYSQL_HOST`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE` (default `notify`), `MYSQL_TLS_MODE` (default `required`, `disabled` only with `APP_ENV=test`), `NOTIFY_ENCRYPTION_KEY` (URL-safe base64 encoding of exactly 32 bytes), `NATS_URL`, `INTERNAL_SERVICE_TOKEN`, `AUTH_JWKS_URL`, `AUTH_INTROSPECT_URL`, `AUTH_ACCOUNT_STATUS_URL`, `JWT_ISSUER`, `CORE_URL`, `BATCH_INTERNAL_BASE_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_BOT_USERNAME`, `TELEGRAM_WEBHOOK_SECRET`, `PUBLIC_APP_URL`, `CORS_ALLOWED_ORIGINS`, `HTTP_HOST`, and `HTTP_PORT`. Telegram channel connect and explicit test delivery remain unavailable unless the bot token, username, webhook secret, initialized MySQL, and encryption key are configured; scheduled reminder consumption additionally requires NATS and `INTERNAL_SERVICE_TOKEN`. Before delivery, notify checks the current batch dispatch generation, core's authoritative schedule validity, and batch generation again; metadata-only edits can update the title without creating another dispatch. The internal channel capability endpoint is `/internal/users/{user_id}/channels` and requires the service bearer token; only verified, consented channels are returned, without destinations. The Telegram webhook accepts only private chats where sender and chat IDs match.
+### MySQL configuration
+
+Use one complete family of connection settings. Selection depends on the presence of keys, including empty values.
+
+| Priority | Required keys | Optional keys |
+| --- | --- | --- |
+| 1 | `MYSQL_HOST`, `MYSQL_USER`, `MYSQL_PASSWORD` | `MYSQL_DATABASE`, `MYSQL_PORT` |
+| 2 | `DB_HOST`, `DB_USER`, `DB_PASSWORD` | `DB_NAME`, `DB_PORT` |
+
+Any first-row key selects that entire row, even a port or schema alone. No credentials or overrides are borrowed from the other row. When both rows are absent, diagnostics list the first-row requirements. Omitted ports default to 3306. An explicit port must be a decimal integer from 1 to 65535. Supply a host name or address separately from its port. A Kubernetes service link such as `MYSQL_PORT=tcp://<address>:<port>` is ignored only when it matches the accompanying `MYSQL_SERVICE_HOST` and `MYSQL_SERVICE_PORT`. This rule also applies to `DB_PORT`.
+
+The default schema is `notify`. For the second row, omit `DB_NAME` or set it to exactly `notify`. A different value fails validation before connection to prevent initialization in a sibling service's database. For a custom dedicated schema, use the complete first row with explicit `MYSQL_DATABASE`. Verify this choice carefully. Startup checks the selected schema and runs the packaged table creation statements. Provision the schema separately and restrict the service identity to `CREATE`, `REFERENCES`, `SELECT`, `INSERT`, `UPDATE` and `DELETE` within that schema only. `REFERENCES` is required to create the foreign key from Telegram challenges to channels. Missing this grant can cause MySQL error 1142 even after a successful login. Startup replays `CREATE TABLE IF NOT EXISTS` on each restart.
+
+`MYSQL_TLS_MODE` applies to either family and does not select one. It defaults to `required`, with certificate and hostname verification and a negotiated session cipher check. For a private issuer, mount a trusted PEM CA bundle read-only and set `MYSQL_TLS_CA_FILE` to its path. Choose a host name included in the server certificate. The setting affects only MySQL and works with either family. Only `APP_ENV=test` allows `disabled`. Both families require a stable `NOTIFY_ENCRYPTION_KEY` containing exactly 32 bytes encoded as canonical URL-safe base64, with or without final padding. Replacing that key without migrating existing destinations can make them unreadable.
+
+### Read-only readiness checks
+
+1. Inspect the running service's `GET /healthz` and `GET /readyz` through an authorized internal route. HTTP 200 on readiness requires both a ready database with a successful ping and connected event subscriptions. The `delivery` field is independent. `GET /capabilities` reports Telegram availability without sending a test message.
+2. Check only the names of injected keys and their configuration references. Include any automatically injected port variables. Avoid printing environment values, secret contents, connection strings or host names. Missing storage keys or an invalid encryption key leave storage unavailable. Invalid explicit ports, TLS modes and schema settings stop startup.
+3. Inspect startup diagnostics. For `connection`, check routing and port configuration. For `tls`, check certificate trust, identity and server TLS support. For `authentication` or `permissions`, ask the database administrator to verify the selected identity and schema-scoped grants. For `schema_missing`, `schema_mismatch` or `schema_initialization`, verify dedicated schema provisioning and migration status. Do not restart the service as a read-only probe because startup performs DDL.
+4. Check `NATS_URL` and `INTERNAL_SERVICE_TOKEN` references separately. NATS waits for database setup and reports subscription readiness only after both reminder and account-cleanup subscriptions succeed. If database setup is ready but events remain unavailable, check access to `APP_REMINDERS` and `ACCOUNT_LIFECYCLE` and their consumers.
+
+### Other runtime settings
+
+The service also reads `AUTH_JWKS_URL`, `AUTH_INTROSPECT_URL`, `AUTH_ACCOUNT_STATUS_URL`, `JWT_ISSUER`, `CORE_URL`, `BATCH_INTERNAL_BASE_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_BOT_USERNAME`, `TELEGRAM_WEBHOOK_SECRET`, `PUBLIC_APP_URL`, `CORS_ALLOWED_ORIGINS`, `HTTP_HOST` and `HTTP_PORT`. Telegram channel connect and explicit test delivery require the bot token, username, webhook secret, initialized MySQL and encryption key. Scheduled reminder consumption additionally requires NATS and `INTERNAL_SERVICE_TOKEN`. Before delivery, notify checks the current batch dispatch generation, core's authoritative schedule validity and batch generation again. Metadata-only edits can update the title without creating another dispatch. The internal channel capability endpoint is `/internal/users/{user_id}/channels` and requires the service bearer token. It returns only verified, consented channels without destinations. The Telegram webhook accepts only private chats where sender and chat IDs match.
 
 The history endpoint uses the same internal token to fetch `/internal/users/{user_id}/reminders` from batch with RFC3339 `from`/`to` and `limit` parameters. Batch and notify rows merge on `dispatch_id`. Provider acceptance/test outcomes come from notify, while batch reports pending schedules and final retry exhaustion. No titles, destinations, or raw provider errors are exposed in history.
 
@@ -80,4 +110,4 @@ Run unit and mock-provider tests (no real recipient is contacted):
 python -m unittest discover -s tests
 ```
 
-The GitHub Actions workflow starts MySQL and a local JetStream server and enables the real database transaction/concurrency and NATS publish-failure regression tests. Set `NOTIFY_MYSQL_TEST=1` and `NOTIFY_NATS_TEST=1` only when those local services are available.
+The GitHub Actions workflow starts MySQL and a local JetStream server and enables schema creation as a limited database user, the real database transaction/concurrency and NATS publish-failure regression tests. Set `NOTIFY_MYSQL_TEST=1` and `NOTIFY_NATS_TEST=1` only when those local services are available.
