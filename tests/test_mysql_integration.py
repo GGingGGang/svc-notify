@@ -6,8 +6,10 @@ import threading
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock
 
 from app.config import Settings
+from app.service import NotifyService
 from app.store import Store
 
 
@@ -238,6 +240,97 @@ class MySQLStoreIntegrationTest(unittest.TestCase):
             thread.join(timeout=10)
         self.assertEqual(sum(bool(result["_new_completion"]) for result in results), 1)
         self.store.delete_user(user_id, str(uuid.uuid4()))
+
+    def _dispatch_state(self, event):
+        with self.store.connect() as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT * FROM notification_history WHERE dispatch_id=%s", (event["dispatch_id"],))
+            history = cursor.fetchone()
+            cursor.execute("SELECT * FROM notification_attempts WHERE dispatch_id=%s ORDER BY attempt",
+                           (event["dispatch_id"],))
+            return history, list(cursor.fetchall())
+
+    def test_redelivery_after_provider_disabled_replays_original_acceptance(self):
+        owner = str(uuid.uuid4())
+        self.addCleanup(self.store.delete_user, owner, str(uuid.uuid4()))
+        event = self.event(owner)
+        scheduled = datetime.fromisoformat(event["remind_at"])
+        self.assertEqual(self.store.claim_dispatch(event, None, scheduled), ("claimed", None))
+        accepted = self.store.record_result(event, None, scheduled, "accepted", None, "original-receipt")
+        self.assertTrue(accepted.pop("_new_completion"))
+        initial = self._dispatch_state(event)
+        self.assertEqual(initial[0]["status"], "sent")
+        self.assertEqual(initial[0]["provider_receipt_id"], "original-receipt")
+        self.assertEqual(initial[1][0]["provider_receipt_id"], "original-receipt")
+        telegram = Mock(configured=False)
+        service = NotifyService(Settings(), self.store, auth=Mock(), batch=Mock(), core=Mock(), telegram=telegram)
+        service.metrics = Mock()
+        for configured in (False, True):
+            telegram.configured = configured
+            self.assertEqual(service.deliver(event), accepted)
+        telegram.send_reminder.assert_not_called()
+        service.metrics.record_attempt_completion.assert_not_called()
+        late = self.store.record_result(event, None, scheduled, "skipped", "provider_unavailable", "late")
+        self.assertFalse(late.pop("_new_completion"))
+        self.assertEqual(late, accepted)
+        self.assertEqual(self._dispatch_state(event), initial)
+
+    def test_old_attempt_replay_cannot_regress_newer_processing_or_success(self):
+        owner = str(uuid.uuid4())
+        self.addCleanup(self.store.delete_user, owner, str(uuid.uuid4()))
+        first = self.event(owner)
+        second = dict(first, attempt=2)
+        scheduled = datetime.fromisoformat(first["remind_at"])
+        failed = self.store.record_result(first, None, scheduled, "retryable_failure", "busy", None)
+        failed["_new_completion"] = False
+        self.assertEqual(self.store.claim_dispatch(second, None, scheduled), ("claimed", None))
+        self.assertEqual(self.store.save_terminal_without_channel(second, "skipped", "provider_unavailable"),
+                         {"in_flight": True})
+        self.assertEqual(self.store.save_terminal_without_channel(first, "skipped", "provider_unavailable"), failed)
+        self.assertEqual(self._dispatch_state(second)[0]["status"], "processing")
+        self.store.record_result(second, None, scheduled, "accepted", None, "second-receipt")
+        accepted = self._dispatch_state(second)
+        self.assertEqual(accepted[0]["attempt_count"], 2)
+        self.assertEqual(accepted[0]["provider_receipt_id"], "second-receipt")
+        self.assertEqual(self.store.save_terminal_without_channel(first, "skipped", "provider_unavailable"), failed)
+        self.assertEqual(self._dispatch_state(second), accepted)
+
+    def test_disabled_replay_preserves_interrupted_attempt_and_deletion(self):
+        owner = str(uuid.uuid4())
+        event = self.event(owner)
+        scheduled = datetime.fromisoformat(event["remind_at"])
+        self.store.claim_dispatch(event, None, scheduled)
+        with self.store.connect() as conn, conn.cursor() as cursor:
+            cursor.execute("UPDATE notification_history SET processing_started_at=UTC_TIMESTAMP(3)-INTERVAL 31 SECOND "
+                           "WHERE dispatch_id=%s", (event["dispatch_id"],))
+            conn.commit()
+        stale = self.store.save_terminal_without_channel(event, "skipped", "provider_unavailable")
+        self.assertEqual((stale["status"], stale["reason_code"]), ("unknown", "worker_interrupted"))
+        self.assertTrue(stale["occurred_at"])
+        self.assertTrue(stale["_new_completion"])
+        stale["_new_completion"] = False
+        self.assertEqual(self.store.save_terminal_without_channel(event, "skipped", "provider_unavailable"), stale)
+        self.store.delete_user(owner, str(uuid.uuid4()))
+        deleted = self.store.save_terminal_without_channel(event, "skipped", "provider_unavailable")
+        self.assertEqual(deleted["reason_code"], "account_deleted")
+        self.assertFalse(deleted["_new_completion"])
+        self.assertEqual(self._dispatch_state(event), (None, []))
+
+    def test_conflicting_dispatch_owner_cannot_replay_or_change_receipt(self):
+        owner, other = str(uuid.uuid4()), str(uuid.uuid4())
+        self.addCleanup(self.store.delete_user, owner, str(uuid.uuid4()))
+        self.addCleanup(self.store.delete_user, other, str(uuid.uuid4()))
+        event = self.event(owner)
+        scheduled = datetime.fromisoformat(event["remind_at"])
+        self.store.record_result(event, None, scheduled, "accepted", None, "private-receipt")
+        initial = self._dispatch_state(event)
+        foreign = dict(event, user_id=other)
+        with self.assertRaisesRegex(ValueError, "^dispatch_identity_mismatch$"):
+            self.store.claim_dispatch(foreign, None, scheduled)
+        with self.assertRaisesRegex(ValueError, "^dispatch_identity_mismatch$"):
+            self.store.save_terminal_without_channel(foreign, "skipped", "provider_unavailable")
+        with self.assertRaisesRegex(ValueError, "^dispatch_identity_mismatch$"):
+            self.store.record_result(foreign, None, scheduled, "skipped", "provider_unavailable", None)
+        self.assertEqual(self._dispatch_state(event), initial)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,10 @@
 
 Notification service for verified Telegram channels and reminder dispatch. With no MySQL, encryption key, NATS, or Telegram credentials configured, the process still serves `/healthz`, reports `/readyz` as unavailable, and reports Telegram delivery as disabled through `/capabilities`. It does not send messages in that state.
 
+## Planned 2026.12.18.2
+
+Redelivery of the same dispatch attempt returns its recorded outcome, receipt and timestamp even if the provider has since been disabled. Replays do not send a second message or count another completion.
+
 ## Planned 2026.12.18.1
 
 This release accepts the shared `DB_*` settings, diagnoses database and event readiness separately, and adds paginated history and quiet hours previews. Keep the same encryption key across upgrades. The new views require the matching batch APIs. During a rolling upgrade, notify returns a retryable 503 if the ledger cannot be verified.
