@@ -10,8 +10,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from pymysql.err import MySQLError
+
 from app.auth import AuthClient, AuthenticationError
-from app.batch import BatchClient, BatchUnavailable
+from app.batch import BatchClient, BatchUnavailable, TelegramTimesLimit
 from app.config import Settings
 from app.core import CoreClient, CoreUnavailable
 from app.store import Store
@@ -105,20 +107,43 @@ class NotifyService:
         return {**preferences, "timezone": status["timezone"]}
 
     def set_preferences(self, user_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        if set(body) != {"quiet_hours"}:
-            raise ServiceError(400, "invalid_preferences")
-        quiet = body["quiet_hours"]
-        if quiet is None:
-            start = end = None
-        elif isinstance(quiet, dict) and set(quiet) == {"start", "end"} and all(
-            isinstance(quiet[k], str) and re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", quiet[k]) for k in ("start", "end")
-        ) and quiet["start"] != quiet["end"]:
-            start, end = quiet["start"], quiet["end"]
-        else:
-            raise ServiceError(400, "invalid_quiet_hours")
+        quiet = _quiet_input(body)
         status = self._account(user_id)
-        self._store().set_preferences(user_id, start, end)
-        return {"quiet_hours": quiet, "timezone": status["timezone"]}
+        self._store().set_preferences(user_id, *(quiet or (None, None)))
+        return {"quiet_hours": body["quiet_hours"], "timezone": status["timezone"]}
+
+    def _active_zone(self, user_id: str) -> ZoneInfo:
+        account = self.auth.account_status(user_id)
+        if not isinstance(account, dict) or account.get("user_id", user_id) != user_id:
+            raise ValueError("invalid account")
+        if account.get("active") is False:
+            raise ServiceError(401, "account_inactive")
+        if account.get("active") is not True:
+            raise ValueError("invalid account")
+        return ZoneInfo(account["timezone"])
+
+    def preview_preferences(self, user_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        proposed = _quiet_input(body)
+        if not _UUID.fullmatch(user_id):
+            raise ServiceError(401, "unauthorized")
+        if not self.settings.internal_service_token.strip() or not self.storage_available:
+            raise ServiceError(503, "quiet_preview_incomplete")
+        try:
+            zone = self._active_zone(user_id)
+            current = self._store().preferences_quiet(user_id)
+            now = datetime.now(timezone.utc)
+            start = now.replace(microsecond=now.microsecond // 1000 * 1000)
+            end = start + timedelta(days=30)
+            page = self.batch.telegram_times(user_id, _wire_date(start), _wire_date(end))
+            counts = _quiet_impact(page, user_id, start, end, zone, current, proposed)
+        except TelegramTimesLimit as exc:
+            raise ServiceError(422, "quiet_preview_limit") from exc
+        except (AuthenticationError, BatchUnavailable, KeyError, TypeError, ValueError, OverflowError,
+                MySQLError, OSError, RuntimeError) as exc:
+            raise ServiceError(503, "quiet_preview_incomplete") from exc
+        return {"view": "quiet_impact", "from": _wire_date(start), "to": _wire_date(end), "timezone": zone.key,
+                "current": None if current is None else {"start": current[0], "end": current[1]},
+                "proposed": body["quiet_hours"], **counts}
 
     def history(self, user_id: str, query: dict[str, list[str]]) -> dict[str, Any]:
         if "cursor" in query and (query.get("view") != ["upcoming"] or len(query["cursor"]) != 1
@@ -185,12 +210,7 @@ class NotifyService:
                 after = (_wire_date(scheduled), dispatch)
         end = start + timedelta(days=days)
         try:
-            account = self.auth.account_status(user_id)
-            if account.get("active") is False:
-                raise ServiceError(401, "account_inactive")
-            if account.get("active") is not True or account.get("user_id", user_id) != user_id:
-                raise ValueError("invalid account")
-            zone = ZoneInfo(account["timezone"])
+            zone = self._active_zone(user_id)
             quiet = self._store().preferences_quiet(user_id)
             # Keep the public window fixed, but skip reminders already past when resuming.
             page = self.batch.upcoming_reminders(user_id, _wire_date(now), _wire_date(end), limit, schedule_id,
@@ -419,6 +439,51 @@ def _upcoming_time(value: str) -> datetime:
     if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?Z", value):
         raise ValueError("invalid upcoming time")
     return _parse_date(value)
+
+
+def _quiet_input(body: dict[str, Any]) -> tuple[str, str] | None:
+    if not isinstance(body, dict) or set(body) != {"quiet_hours"}:
+        raise ServiceError(400, "invalid_preferences")
+    quiet = body["quiet_hours"]
+    if quiet is None:
+        return None
+    if (not isinstance(quiet, dict) or set(quiet) != {"start", "end"} or quiet["start"] == quiet["end"]
+            or not all(isinstance(v, str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", v)
+                       for v in quiet.values())):
+        raise ServiceError(400, "invalid_quiet_hours")
+    return quiet["start"], quiet["end"]
+
+
+def _quiet_impact(page: dict[str, Any], user_id: str, start: datetime, end: datetime, zone: ZoneInfo,
+                  current: tuple[str, str] | None, proposed: tuple[str, str] | None) -> dict[str, int]:
+    if (not isinstance(page, dict) or set(page) != {"view", "user_id", "from", "to", "times"}
+            or page["view"] != "telegram_times" or page["user_id"] != user_id
+            or _upcoming_time(page["from"]) != start or _upcoming_time(page["to"]) != end
+            or not isinstance(page.get("times"), list) or len(page["times"]) > 5000):
+        raise ValueError("invalid telegram times")
+    total = matched = added = removed = 0
+    previous = None
+    for group in page["times"]:
+        if not isinstance(group, dict) or set(group) != {"scheduled_at", "count"}:
+            raise ValueError("invalid time group")
+        scheduled = _upcoming_time(group["scheduled_at"])
+        count = group["count"]
+        if (not start <= scheduled < end or (previous is not None and scheduled <= previous)
+                or type(count) is not int or count <= 0 or total + count > 2**53 - 1):
+            raise ValueError("invalid time or count")
+        previous = scheduled
+        total += count
+        local = scheduled.astimezone(zone).strftime("%H:%M")
+        before = current is not None and _in_quiet_hours(local, *current)
+        after = proposed is not None and _in_quiet_hours(local, *proposed)
+        if before:
+            matched += count
+        if before and not after:
+            removed += count
+        elif after and not before:
+            added += count
+    return {"total": total, "current_matches": matched, "proposed_matches": matched + added - removed,
+            "added": added, "removed": removed}
 
 
 def _upcoming_rows(page: dict[str, Any], user_id: str, schedule_id: str | None, start: datetime,

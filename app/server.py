@@ -12,6 +12,7 @@ from opentelemetry import propagate, trace
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
 from app.config import Settings
+from app.json_validation import unique_fields
 from app.metrics import Metrics
 from app.service import NotifyService, ServiceError
 
@@ -136,7 +137,9 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif method == "GET" and path == "/preferences/notifications":
             self._json(HTTPStatus.OK, self.server.notify.preferences(user_id))
         elif method == "PUT" and path == "/preferences/notifications":
-            self._json(HTTPStatus.OK, self.server.notify.set_preferences(user_id, self._body()))
+            self._json(HTTPStatus.OK, self.server.notify.set_preferences(user_id, self._body(strict=True)))
+        elif method == "POST" and path == "/preferences/notifications/preview":
+            self._json(HTTPStatus.OK, self.server.notify.preview_preferences(user_id, self._body(strict=True)))
         elif method == "POST" and path == "/notifications/test":
             body = self._body()
             if set(body) != {"channel_id"} or not isinstance(body["channel_id"], str):
@@ -170,7 +173,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         else:
             self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
-    def _body(self) -> dict:
+    def _body(self, *, strict: bool = False) -> dict:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError as exc:
@@ -178,7 +181,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         if length < 0 or length > 32768:
             raise ServiceError(413, "request_too_large")
         raw = self.rfile.read(length)
-        body = json.loads(raw or b"{}")
+        body = json.loads(raw or b"{}", object_pairs_hook=unique_fields if strict else None)
         if not isinstance(body, dict):
             raise ValueError("JSON object required")
         return body
@@ -224,7 +227,7 @@ def _route_template(path: str) -> str:
         return "/channels/{channel_id}/consent" if path.endswith("/consent") else "/channels/{channel_id}"
     return path if path in {"/healthz", "/readyz", "/metrics", "/capabilities", "/channels",
                            "/channels/telegram/connect", "/preferences/notifications", "/notifications",
-                           "/notifications/test", "/webhooks/telegram"} else "/{unmatched}"
+                           "/preferences/notifications/preview", "/notifications/test", "/webhooks/telegram"} else "/{unmatched}"
 
 
 def _allowed_origins(settings: Settings) -> set[str]:

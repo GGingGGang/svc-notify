@@ -101,6 +101,73 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(body["notifications"], [])
             self.assertIsNone(body["next_cursor"])
 
+    def test_quiet_preview_loopback_ledger_and_failure_mapping(self):
+        owner = "12345678-1234-1234-1234-123456789abc"
+        url = self.base_url + "/v1/notify/preferences/notifications/preview"
+        headers = {"Authorization": "Bearer test", "Content-Type": "application/json"}
+        body = b'{"quiet_hours":null}'
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(Request(url, data=body), timeout=5)
+        self.assertEqual(caught.exception.code, 401)
+        requests = []
+
+        class Ledger(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                parts = urlsplit(self.path)
+                params = parse_qs(parts.query)
+                requests.append((parts.path, params, self.headers.get("Authorization")))
+                raw = json.dumps({"view": "telegram_times", "user_id": owner, "from": params["from"][0],
+                                  "to": params["to"][0],
+                                  "times": [{"scheduled_at": params["from"][0], "count": 6}]}).encode()
+                status = self.server.status
+                self.send_response(status)
+                self.send_header("Content-Length", str(self.server.length or len(raw)))
+                self.end_headers()
+                if status == 200 and not self.server.length:
+                    self.wfile.write(raw)
+
+        ledger = ThreadingHTTPServer(("127.0.0.1", 0), Ledger)
+        ledger.status, ledger.length = 200, None
+        thread = threading.Thread(target=ledger.serve_forever)
+        thread.start()
+        self.addCleanup(ledger.server_close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(ledger.shutdown)
+        notify = self.server.notify
+        notify.settings = Settings(internal_service_token="test-only", batch_url=f"http://127.0.0.1:{ledger.server_port}")
+        notify.batch = BatchClient(notify.settings)
+        notify.auth.user_id = Mock(return_value=owner)
+        notify.auth.account_status = Mock(return_value={"active": True, "timezone": "Asia/Seoul"})
+        notify.store = Mock(available=True, schema_ready=True)
+        notify.store.preferences_quiet.return_value = None
+        for invalid in (b"{}", b'{"quiet_hours":{"start":"24:00","end":"00:00"}}', b"[]",
+                        b'{"quiet_hours":null,"quiet_hours":null}'):
+            with self.assertRaises(HTTPError) as caught:
+                urlopen(Request(url, data=invalid, headers=headers), timeout=5)
+            self.assertEqual(caught.exception.code, 400)
+        self.assertEqual(requests, [])
+        with urlopen(Request(url, data=body, headers=headers), timeout=5) as response:
+            result = json.load(response)
+        self.assertEqual(requests, [(f"/internal/users/{owner}/reminders/telegram-times",
+                                     {"from": [result["from"]], "to": [result["to"]]}, "Bearer test-only")])
+        self.assertEqual(result["total"], 6)
+        self.assertEqual(result["timezone"], "Asia/Seoul")
+        self.assertNotIn("user_id", result)
+        self.assertNotIn("times", result)
+        for status, length, expected, reason in [(422, None, 422, "quiet_preview_limit"),
+                                                 (503, None, 503, "quiet_preview_incomplete"),
+                                                 (200, 512 * 1024 + 1, 503, "quiet_preview_incomplete")]:
+            ledger.status, ledger.length = status, length
+            with self.assertRaises(HTTPError) as caught:
+                urlopen(Request(url, data=body, headers=headers), timeout=5)
+            self.assertEqual(caught.exception.code, expected)
+            self.assertEqual(json.load(caught.exception), {"error": reason})
+        notify.store.set_preferences.assert_not_called()
+        notify.store.verified_telegram_consent.assert_not_called()
+
     def test_upcoming_cursor_roundtrip_through_loopback_batch(self):
         owner = "12345678-1234-1234-1234-123456789abc"
         sid = "12345678-1234-1234-1234-123456789def"

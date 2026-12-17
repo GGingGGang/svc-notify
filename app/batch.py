@@ -2,21 +2,59 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from http.client import HTTPException
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
 
 from app.config import Settings
+from app.json_validation import unique_fields
 
 
 class BatchUnavailable(Exception):
     pass
 
 
+class TelegramTimesLimit(Exception):
+    pass
+
+
+class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class BatchClient:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+
+    def telegram_times(self, user_id: str, from_at: str, to_at: str) -> dict[str, Any]:
+        if not self.settings.internal_service_token.strip():
+            raise BatchUnavailable("batch_unavailable")
+        user = urllib.parse.quote(user_id, safe="")
+        query = urllib.parse.urlencode({"from": from_at, "to": to_at})
+        url = f"{self.settings.batch_url.rstrip('/')}/internal/users/{user}/reminders/telegram-times?{query}"
+        request = urllib.request.Request(url, headers={
+            "Authorization": f"Bearer {self.settings.internal_service_token}",
+            "Accept": "application/json",
+        })
+        max_bytes = 512 * 1024
+        try:
+            with urllib.request.build_opener(_RejectRedirects()).open(request, timeout=2) as response:
+                if response.status != 200 or int(response.headers.get("Content-Length", 0)) > max_bytes:
+                    raise BatchUnavailable("batch_contract_mismatch")
+                payload = response.read(max_bytes + 1)
+                if len(payload) > max_bytes or int(response.headers.get("Content-Length", len(payload))) != len(payload):
+                    raise BatchUnavailable("batch_contract_mismatch")
+                return json.loads(payload, object_pairs_hook=unique_fields)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code == 422:
+                raise TelegramTimesLimit() from exc
+            raise BatchUnavailable("batch_unavailable") from exc
+        except (OSError, HTTPException, ValueError, RecursionError) as exc:
+            raise BatchUnavailable("batch_unavailable") from exc
 
     def reminder_validity(self, event: dict[str, Any]) -> dict[str, Any]:
         if not self.settings.internal_service_token:

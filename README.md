@@ -12,7 +12,7 @@ python -m app.main
 The user API is mounted at `/v1/notify` by the gateway (the service also accepts the unprefixed paths locally):
 
 - `GET /channels`, `POST /channels/telegram/connect`, `PATCH /channels/{id}/consent`, `DELETE /channels/{id}` manage a Telegram channel. Ownership is proved by completing the returned `t.me` `/start` link through the configured Telegram webhook; a chat ID submitted by the user is never accepted.
-- `GET` and `PUT /preferences/notifications` manage quiet hours in the account's authoritative timezone.
+- `GET` and `PUT /preferences/notifications` manage quiet hours in the account's authoritative timezone. `POST /preferences/notifications/preview` compares the current and proposed settings without saving.
 - `GET /notifications` returns the caller's merged 30-day history of scheduled reminders and notify attempts, bounded to 100 rows. It uses batch's user-scoped reminder ledger plus notify provider/test records; if batch history is unavailable, it returns `503 history_incomplete` rather than an empty partial history. `POST /notifications/test` requires an `Idempotency-Key` and is rate-limited to one request per channel per minute.
 - `GET /capabilities` reports configured provider availability. `GET /healthz`, `/readyz`, and `/metrics` are service endpoints.
 
@@ -25,6 +25,16 @@ To see one schedule, send a user bearer token with `GET /notifications?schedule_
 Roll out batch before notify, then the web client. The scoped internal request passes the same `schedule_id` to batch. Missing scope confirmation from an older batch, mismatched rows or batch unavailability produce `503 history_incomplete`. No schema migration is needed.
 
 Python's `zoneinfo` uses the packaged `tzdata` fallback on systems without an IANA timezone database, including Windows.
+
+### Quiet hours impact
+
+Send a user bearer token to `POST /preferences/notifications/preview` with the same JSON body as the preferences PUT. Use `{"quiet_hours":{"start":"22:00","end":"07:00"}}` or `{"quiet_hours":null}` to preview turning quiet hours off. Both endpoints require distinct times in 24-hour ASCII `HH:MM` format and reject extra or duplicate fields.
+
+The service compares pending Telegram reminders over the next 30 × 24 hours, including the current UTC millisecond and excluding the end. It converts each scheduled instant into the account timezone before comparing local times. The start is inclusive and the end is exclusive, including overnight intervals and repeated hours during daylight saving changes.
+
+The response includes `view` set to `quiet_impact`, UTC `from` and `to`, `timezone`, and `current` and `proposed` as time pairs or null. Counts include all reminders sharing an instant. `total` counts all Telegram reminders in the window. `current_matches` and `proposed_matches` count reminders within each interval. `added` counts reminders newly inside quiet hours and `removed` counts reminders leaving them. These counts are independent of channel connection, consent and provider availability. Preview neither saves preferences nor sends messages.
+
+Deploy the batch endpoint `GET /internal/users/{userId}/reminders/telegram-times?from=...&to=...` before notify. The internal bearer request accepts up to 5,000 strictly increasing time groups and 512 KiB. A batch 422 returns `422 quiet_preview_limit`. Unavailable dependencies or inconsistent results return `503 quiet_preview_incomplete`. The preview never returns partial totals.
 
 ### Upcoming reminder preview
 
