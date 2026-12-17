@@ -307,9 +307,14 @@ class Store:
             conn.commit()
 
     def history(self, user_id: str, from_at: datetime, to_at: datetime, limit: int = 100,
-                schedule_id: str | None = None) -> list[dict[str, Any]]:
+                schedule_id: str | None = None, *, recent: bool = False,
+                before: tuple[datetime, str] | None = None) -> list[dict[str, Any]]:
         scope = "AND h.schedule_id=%s AND h.is_test=0 " if schedule_id is not None else ""
         args = (user_id, schedule_id) if schedule_id is not None else (user_id,)
+        if before is not None:
+            scope += "AND (COALESCE(h.scheduled_at,h.created_at),h.dispatch_id) < (%s,%s) "
+            args += (_utc_naive(before[0]), before[1])
+        fetch_limit = min(max(int(limit), 1), 100) + int(recent)
         with self.connect() as conn, conn.cursor() as cursor:
             cursor.execute(
                 "SELECT id,dispatch_id,schedule_id,channel,status,reason_code,attempt_count,scheduled_at,created_at,is_test "
@@ -318,14 +323,15 @@ class Store:
                 "AND COALESCE(h.scheduled_at,h.created_at) < %s "
                 "AND COALESCE(h.scheduled_at,h.created_at) >= UTC_TIMESTAMP(3)-INTERVAL 30 DAY "
                 "ORDER BY COALESCE(h.scheduled_at,h.created_at) DESC, h.dispatch_id DESC LIMIT %s",
-                (*args, _utc_naive(from_at), _utc_naive(to_at), min(max(int(limit), 1), 100)),
+                (*args, _utc_naive(from_at), _utc_naive(to_at), fetch_limit),
             )
             rows = cursor.fetchall()
         return [{"id": row["id"], "dispatch_id": row["dispatch_id"], "channel": row["channel"], "status": row["status"],
                  "reason_code": row["reason_code"], "attempt_count": row["attempt_count"],
                  "scheduled_at": _iso(row["scheduled_at"]), "created_at": _iso(row["created_at"]),
                  "is_test": bool(row["is_test"]),
-                 **({"schedule_id": row["schedule_id"]} if schedule_id is not None else {})} for row in rows]
+                 **({"schedule_id": row["schedule_id"]} if schedule_id is not None or (recent and row["schedule_id"])
+                    else {})} for row in rows]
 
     def verified_telegram_consent(self, user_id: str) -> bool | None:
         """Return None without a verified destination. Preview never retrieves the destination."""

@@ -18,7 +18,7 @@ from app.config import Settings
 from app.core import CoreClient, CoreUnavailable
 from app.store import Store
 from app.telegram import DeliveryResult, TelegramAdapter
-from app.upcoming_cursor import UpcomingCursor
+from app.upcoming_cursor import RecentCursor, UpcomingCursor
 
 
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -146,7 +146,7 @@ class NotifyService:
                 "proposed": body["quiet_hours"], **counts}
 
     def history(self, user_id: str, query: dict[str, list[str]]) -> dict[str, Any]:
-        if "cursor" in query and (query.get("view") != ["upcoming"] or len(query["cursor"]) != 1
+        if "cursor" in query and (query.get("view") not in (["upcoming"], ["recent"]) or len(query["cursor"]) != 1
                                   or not query["cursor"][0]):
             raise ServiceError(400, "invalid_cursor")
         schedule_id = None
@@ -155,6 +155,8 @@ class NotifyService:
             if len(values) != 1 or not _UUID.fullmatch(values[0].lower()):
                 raise ServiceError(400, "invalid_schedule_id")
             schedule_id = values[0].lower()
+        if query.get("view") == ["recent"]:
+            return self._recent(user_id, query, schedule_id)
         if "view" in query or "days" in query:
             return self._upcoming(user_id, query, schedule_id)
         now = datetime.now(timezone.utc)
@@ -186,6 +188,56 @@ class NotifyService:
                 row["schedule_id"] = schedule_id
             return {"schedule_id": schedule_id, "notifications": notifications}
         return {"notifications": notifications}
+
+    def _recent(self, user_id: str, query: dict[str, list[str]], schedule_id: str | None) -> dict[str, Any]:
+        if set(query) - {"view", "days", "limit", "schedule_id", "cursor"}:
+            raise ServiceError(400, "invalid_recent_query")
+        days = _positive_param(query, "days", 30)
+        limit = _positive_param(query, "limit", 100)
+        if not _UUID.fullmatch(user_id):
+            raise ServiceError(401, "unauthorized")
+        if not self.settings.internal_service_token.strip():
+            raise ServiceError(503, "history_incomplete")
+        cursor = RecentCursor(self.settings.internal_service_token, user_id, schedule_id, days, limit)
+        now = datetime.now(timezone.utc)
+        now = now.replace(microsecond=now.microsecond // 1000 * 1000)
+        end = now
+        before = None
+        if "cursor" in query:
+            try:
+                end, scheduled, dispatch = cursor.resume(query["cursor"][0], now)
+            except (ValueError, OverflowError) as exc:
+                raise ServiceError(400, "invalid_cursor") from exc
+            before = (scheduled, dispatch)
+        start = end - timedelta(days=days)
+        # The public window stays fixed. Both ledgers must still honor the moving retention cutoff.
+        lower = max(start, now - timedelta(days=30))
+        rows = []
+        has_more = False
+        try:
+            zone = self._active_zone(user_id)
+            if before is None or before[0] >= lower:
+                if not self.storage_available:
+                    raise ServiceError(503, "history_incomplete")
+                local = self._store().history(user_id, lower, end, limit, schedule_id, recent=True, before=before)
+                position = (_wire_date(before[0]), before[1]) if before else None
+                page = self.batch.recent_reminders(user_id, _wire_date(lower), _wire_date(end), limit, schedule_id,
+                                                   before=position)
+                rows = _recent_rows(local, page, user_id, schedule_id, lower, end, limit, before)
+                has_more = page["has_more"] or len(rows) > limit
+                rows = rows[:limit]
+        except (AuthenticationError, BatchUnavailable, KeyError, TypeError, ValueError, OverflowError,
+                MySQLError, OSError, RuntimeError) as exc:
+            raise ServiceError(503, "history_incomplete") from exc
+        next_cursor = None
+        if has_more:
+            last = rows[-1]
+            next_cursor = cursor.issue(end, _parse_date(last["scheduled_at"] or last["created_at"]), last["dispatch_id"])
+        result = {"view": "recent", "from": _wire_date(start), "to": _wire_date(end), "timezone": zone.key,
+                  "has_more": has_more, "next_cursor": next_cursor, "notifications": rows}
+        if schedule_id is not None:
+            result["schedule_id"] = schedule_id
+        return result
 
     def _upcoming(self, user_id: str, query: dict[str, list[str]], schedule_id: str | None) -> dict[str, Any]:
         if query.get("view") != ["upcoming"] or set(query) - {"view", "days", "limit", "schedule_id", "cursor"}:
@@ -431,13 +483,13 @@ def _wire_date(value: datetime) -> str:
 def _positive_param(query: dict[str, list[str]], name: str, maximum: int) -> int:
     values = query.get(name, [str(maximum)])
     if len(values) != 1 or not re.fullmatch("[1-9][0-9]{0,2}", values[0]) or int(values[0]) > maximum:
-        raise ServiceError(400, "invalid_upcoming_query")
+        raise ServiceError(400, "invalid_recent_query" if query.get("view") == ["recent"] else "invalid_upcoming_query")
     return int(values[0])
 
 
-def _upcoming_time(value: str) -> datetime:
+def _ledger_time(value: str) -> datetime:
     if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?Z", value):
-        raise ValueError("invalid upcoming time")
+        raise ValueError("invalid ledger time")
     return _parse_date(value)
 
 
@@ -458,7 +510,7 @@ def _quiet_impact(page: dict[str, Any], user_id: str, start: datetime, end: date
                   current: tuple[str, str] | None, proposed: tuple[str, str] | None) -> dict[str, int]:
     if (not isinstance(page, dict) or set(page) != {"view", "user_id", "from", "to", "times"}
             or page["view"] != "telegram_times" or page["user_id"] != user_id
-            or _upcoming_time(page["from"]) != start or _upcoming_time(page["to"]) != end
+            or _ledger_time(page["from"]) != start or _ledger_time(page["to"]) != end
             or not isinstance(page.get("times"), list) or len(page["times"]) > 5000):
         raise ValueError("invalid telegram times")
     total = matched = added = removed = 0
@@ -466,7 +518,7 @@ def _quiet_impact(page: dict[str, Any], user_id: str, start: datetime, end: date
     for group in page["times"]:
         if not isinstance(group, dict) or set(group) != {"scheduled_at", "count"}:
             raise ValueError("invalid time group")
-        scheduled = _upcoming_time(group["scheduled_at"])
+        scheduled = _ledger_time(group["scheduled_at"])
         count = group["count"]
         if (not start <= scheduled < end or (previous is not None and scheduled <= previous)
                 or type(count) is not int or count <= 0 or total + count > 2**53 - 1):
@@ -498,7 +550,7 @@ def _upcoming_rows(page: dict[str, Any], user_id: str, schedule_id: str | None, 
     seen = set()
     previous = None
     if after is not None:
-        echoed = _upcoming_time(page["after_at"])
+        echoed = _ledger_time(page["after_at"])
         if (_wire_date(echoed), page["after_dispatch_id"]) != after:
             raise ValueError("invalid upcoming position")
         previous = (echoed, after[1])
@@ -512,7 +564,7 @@ def _upcoming_rows(page: dict[str, Any], user_id: str, schedule_id: str | None, 
                 or not _UUID.fullmatch(item["schedule_id"]) or (schedule_id and item["schedule_id"] != schedule_id)
                 or not _UUID.fullmatch(item["dispatch_id"]) or item["dispatch_id"] in seen):
             raise ValueError("invalid upcoming row")
-        scheduled = _upcoming_time(item["scheduled_at"])
+        scheduled = _ledger_time(item["scheduled_at"])
         dispatch = item["dispatch_id"]
         if not start <= scheduled < end or (previous is not None and (scheduled, dispatch) <= previous):
             raise ValueError("invalid upcoming order or time")
@@ -523,6 +575,68 @@ def _upcoming_rows(page: dict[str, Any], user_id: str, schedule_id: str | None, 
                      "channel": item["channel"], "status": "pending", "scheduled_at": _wire_date(scheduled),
                      "is_test": False, "quiet_hours_match": quiet is not None and _in_quiet_hours(local_time, *quiet),
                      "delivery_hint": "channel_unavailable"})
+    return rows
+
+
+def _recent_rows(local: list[dict[str, Any]], page: dict[str, Any], user_id: str, schedule_id: str | None,
+                 start: datetime, end: datetime, limit: int, before: tuple[datetime, str] | None) -> list[dict[str, Any]]:
+    if (not isinstance(page, dict) or page.get("view") != "recent" or page.get("user_id") != user_id
+            or "after_at" in page or "after_dispatch_id" in page
+            or ("schedule_id" in page) != (schedule_id is not None) or page.get("schedule_id") != schedule_id
+            or not isinstance(page.get("has_more"), bool) or not isinstance(page.get("reminders"), list)
+            or len(page["reminders"]) > limit or (page["has_more"] and len(page["reminders"]) != limit)
+            or not isinstance(local, list) or len(local) > limit + 1):
+        raise ValueError("invalid recent page")
+    if before is not None:
+        if (_ledger_time(page["before_at"]), page["before_dispatch_id"]) != before:
+            raise ValueError("invalid recent position")
+    elif "before_at" in page or "before_dispatch_id" in page:
+        raise ValueError("unexpected recent position")
+
+    remote = page["reminders"]
+    identities = {}
+    for source, is_local in ((remote, False), (local, True)):
+        previous = before
+        seen = {before[1]} if before else set()
+        for item in source:
+            if not isinstance(item, dict) or item.get("user_id", user_id) != user_id:
+                raise ValueError("invalid history owner")
+            dispatch = item["dispatch_id"]
+            sid = item.get("schedule_id")
+            test = item.get("is_test", False)
+            if (not _UUID.fullmatch(dispatch) or dispatch in seen or item["channel"] not in {"telegram", "push", "email"}
+                    or not isinstance(test, bool) or (test and (not is_local or schedule_id is not None))
+                    or (sid is not None and not _UUID.fullmatch(sid)) or (not is_local and not sid)
+                    or (schedule_id is not None and sid != schedule_id)
+                    or (is_local and (not _UUID.fullmatch(item["id"]) or item["status"] not in {
+                        "pending", "processing", "sent", "failed", "unknown", "skipped", "cancelled"}))
+                    or type(item.get("attempt_count")) is not int or not 0 <= item["attempt_count"] <= 2**53 - 1):
+                raise ValueError("invalid recent row")
+            seen.add(dispatch)
+            scheduled = _ledger_time(item["scheduled_at"]) if item.get("scheduled_at") is not None else None
+            created = _ledger_time(item["created_at"]) if item.get("created_at") is not None else None
+            instant = scheduled or created
+            if instant is None or not start <= instant < end or (previous and (instant, dispatch) >= previous):
+                raise ValueError("invalid recent order or time")
+            previous = (instant, dispatch)
+            identity = (instant, sid, item["channel"], test)
+            if identities.setdefault(dispatch, identity) != identity:
+                raise ValueError("conflicting dispatch identities")
+
+    # Each source returned its ordered prefix. The first limit unique keys are complete even
+    # when the two prefixes overlap. One extra local row or the batch flag proves there is more.
+    merged = _merge_histories(local, remote, limit + 1)
+    rows = []
+    for item in merged:
+        row = {key: item[key] for key in ("id", "dispatch_id", "channel", "status", "attempt_count", "is_test")}
+        reason = item.get("reason_code")
+        row["reason_code"] = reason if isinstance(reason, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", reason) else None
+        for key in ("scheduled_at", "created_at"):
+            row[key] = _wire_date(_parse_date(item[key])) if item.get(key) is not None else None
+        sid = identities[item["dispatch_id"]][1]
+        if sid and not row["is_test"]:
+            row["schedule_id"] = sid
+        rows.append(row)
     return rows
 
 

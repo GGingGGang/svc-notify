@@ -1,4 +1,4 @@
-"""Short-lived keyset cursor for the upcoming reminder view."""
+"""Short-lived, view-specific cursors for recent and upcoming reminders."""
 from __future__ import annotations
 
 import base64
@@ -18,15 +18,17 @@ def _encode(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
-class UpcomingCursor:
+class _ReminderCursor:
+    view: str
+
     def __init__(self, token: str, owner: str, schedule_id: str | None, days: int, limit: int):
         # Only the position is serialized. Caller identity and filters are authenticated context.
-        context = f"svc-notify/upcoming/v1:{owner}:{schedule_id or ''}:{days}:{limit}:"
+        context = f"svc-notify/{self.view}/v1:{owner}:{schedule_id or ''}:{days}:{limit}:"
         self._key = hmac.digest(token.encode(), context.encode("ascii"), "sha256")
         self._window = timedelta(days=days)
 
-    def issue(self, start: datetime, scheduled: datetime, dispatch: str) -> str:
-        payload = _POSITION.pack((start - _EPOCH) // _MS, (scheduled - _EPOCH) // _MS, UUID(dispatch).bytes)
+    def issue(self, anchor: datetime, scheduled: datetime, dispatch: str) -> str:
+        payload = _POSITION.pack((anchor - _EPOCH) // _MS, (scheduled - _EPOCH) // _MS, UUID(dispatch).bytes)
         return _encode(payload + hmac.digest(self._key, payload, "sha256"))
 
     def resume(self, value: str, now: datetime) -> tuple[datetime, datetime, str]:
@@ -37,8 +39,17 @@ class UpcomingCursor:
         payload, signature = raw[:_POSITION.size], raw[_POSITION.size:]
         if not hmac.compare_digest(signature, hmac.digest(self._key, payload, "sha256")) or _encode(raw) != value:
             raise ValueError("invalid cursor")
-        start_ms, scheduled_ms, dispatch = _POSITION.unpack(payload)
-        start, scheduled = _EPOCH + start_ms * _MS, _EPOCH + scheduled_ms * _MS
-        if not start <= now < start + timedelta(minutes=15) or not start <= scheduled < start + self._window:
+        anchor_ms, scheduled_ms, dispatch = _POSITION.unpack(payload)
+        anchor, scheduled = _EPOCH + anchor_ms * _MS, _EPOCH + scheduled_ms * _MS
+        start = anchor - self._window if self.view == "recent" else anchor
+        if not anchor <= now < anchor + timedelta(minutes=15) or not start <= scheduled < start + self._window:
             raise ValueError("invalid cursor")
-        return start, scheduled, str(UUID(bytes=dispatch))
+        return anchor, scheduled, str(UUID(bytes=dispatch))
+
+
+class UpcomingCursor(_ReminderCursor):
+    view = "upcoming"
+
+
+class RecentCursor(_ReminderCursor):
+    view = "recent"

@@ -169,11 +169,19 @@ class ServerTest(unittest.TestCase):
         notify.store.verified_telegram_consent.assert_not_called()
 
     def test_upcoming_cursor_roundtrip_through_loopback_batch(self):
+        self._cursor_roundtrip("upcoming", "after", 1)
+
+    def test_recent_cursor_roundtrip_through_loopback_batch(self):
+        self._cursor_roundtrip("recent", "before", -1)
+
+    def _cursor_roundtrip(self, view, direction, hours):
         owner = "12345678-1234-1234-1234-123456789abc"
         sid = "12345678-1234-1234-1234-123456789def"
         first = "12345678-1234-1234-1234-000000000001"
         second = "12345678-1234-1234-1234-000000000002"
-        at = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
+        if view == "recent":
+            first, second = second, first
+        at = (datetime.now(timezone.utc) + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S")
         requests = []
 
         class Ledger(BaseHTTPRequestHandler):
@@ -184,12 +192,13 @@ class ServerTest(unittest.TestCase):
                 parts = urlsplit(self.path)
                 params = parse_qs(parts.query)
                 requests.append((parts.path, params, self.headers.get("Authorization")))
-                more = "after_at" not in params
-                body = {"view": "upcoming", "user_id": owner, "has_more": more, "reminders": [
+                more = f"{direction}_at" not in params
+                body = {"view": view, "user_id": owner, "has_more": more, "reminders": [
                     {"dispatch_id": first if more else second, "schedule_id": sid, "channel": "telegram",
-                     "status": "pending", "scheduled_at": at + "Z"}]}
+                     "status": "pending", "scheduled_at": at + "Z", "attempt_count": 0}]}
                 if not more:
-                    body.update(after_at=at + "Z", after_dispatch_id=first)
+                    body[f"{direction}_at"] = at + "Z"
+                    body[f"{direction}_dispatch_id"] = first
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(json.dumps(body).encode())
@@ -205,9 +214,10 @@ class ServerTest(unittest.TestCase):
         notify.batch = BatchClient(notify.settings)
         notify.auth.user_id = Mock(return_value=owner)
         notify.auth.account_status = Mock(return_value={"active": True, "timezone": "UTC"})
-        notify.store = Mock(available=True)
+        notify.store = Mock(available=True, schema_ready=True)
+        notify.store.history.return_value = []
         notify.store.preferences_quiet.return_value = None
-        url = self.base_url + "/notifications?view=upcoming&limit=1"
+        url = self.base_url + f"/notifications?view={view}&limit=1"
         headers = {"Authorization": "Bearer test"}
         with urlopen(Request(url, headers=headers), timeout=5) as response:
             token = json.load(response)["next_cursor"]
@@ -216,19 +226,20 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(last["notifications"][0]["id"], second)
         self.assertIsNone(last["next_cursor"])
         for bad in ("/notifications?cursor=", "/notifications?cursor=" + token,
-                    "/notifications?view=upcoming&cursor=&cursor=" + token):
+                    f"/notifications?view={view}&cursor=&cursor=" + token):
             with self.assertRaises(HTTPError) as caught:
                 urlopen(Request(self.base_url + bad, headers=headers), timeout=5)
             self.assertEqual(caught.exception.code, 400)
             self.assertEqual(json.load(caught.exception), {"error": "invalid_cursor"})
         self.assertEqual(len(requests), 2)
-        self.assertNotIn("after_at", requests[0][1])
-        self.assertNotIn("after_dispatch_id", requests[0][1])
+        self.assertNotIn(f"{direction}_at", requests[0][1])
+        self.assertNotIn(f"{direction}_dispatch_id", requests[0][1])
         path, params, auth = requests[1]
         self.assertEqual(path, f"/internal/users/{owner}/reminders")
         self.assertEqual(auth, "Bearer test-only")
-        self.assertEqual(params["after_at"], [at + ".000Z"])
-        self.assertEqual(params["after_dispatch_id"], [first])
+        self.assertEqual(params["view"], [view])
+        self.assertEqual(params[f"{direction}_at"], [at + ".000Z"])
+        self.assertEqual(params[f"{direction}_dispatch_id"], [first])
         self.assertNotIn("cursor", params)
 
     def test_healthz_continues_incoming_trace_context(self) -> None:

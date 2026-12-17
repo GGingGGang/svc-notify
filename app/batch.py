@@ -83,23 +83,28 @@ class BatchClient:
 
     def reminder_history(self, user_id: str, from_at: str, to_at: str, limit: int = 100,
                          schedule_id: str | None = None) -> list[dict[str, Any]]:
-        body = self._reminders(user_id, from_at, to_at, limit, schedule_id, upcoming=False)
+        body = self._reminders(user_id, from_at, to_at, limit, schedule_id)
         return body["reminders"]
 
     def upcoming_reminders(self, user_id: str, from_at: str, to_at: str, limit: int,
                            schedule_id: str | None, *, after: tuple[str, str] | None = None) -> dict[str, Any]:
-        return self._reminders(user_id, from_at, to_at, limit, schedule_id, upcoming=True, after=after)
+        return self._reminders(user_id, from_at, to_at, limit, schedule_id, view="upcoming", position=after)
+
+    def recent_reminders(self, user_id: str, from_at: str, to_at: str, limit: int,
+                         schedule_id: str | None, *, before: tuple[str, str] | None = None) -> dict[str, Any]:
+        return self._reminders(user_id, from_at, to_at, limit, schedule_id, view="recent", position=before)
 
     def _reminders(self, user_id: str, from_at: str, to_at: str, limit: int, schedule_id: str | None,
-                   *, upcoming: bool, after: tuple[str, str] | None = None) -> dict[str, Any]:
+                   *, view: str | None = None, position: tuple[str, str] | None = None) -> dict[str, Any]:
         if not self.settings.internal_service_token:
             raise BatchUnavailable("batch_unavailable")
         user = urllib.parse.quote(str(user_id), safe="")
         params = {"from": from_at, "to": to_at, "limit": str(limit)}
-        if upcoming:
-            params["view"] = "upcoming"
-            if after is not None:
-                params["after_at"], params["after_dispatch_id"] = after
+        if view:
+            params["view"] = view
+            if position is not None:
+                direction = "before" if view == "recent" else "after"
+                params[f"{direction}_at"], params[f"{direction}_dispatch_id"] = position
         if schedule_id is not None:
             params["schedule_id"] = schedule_id
         query = urllib.parse.urlencode(params)
@@ -113,7 +118,7 @@ class BatchClient:
                 payload = response.read(65537)
                 if len(payload) > 65536:
                     raise BatchUnavailable("batch_contract_mismatch")
-                body = json.loads(payload)
+                body = json.loads(payload, object_pairs_hook=unique_fields)
                 if response.status != 200 or not isinstance(body, dict) or not isinstance(body.get("reminders"), list):
                     raise BatchUnavailable("batch_unavailable")
                 if schedule_id is not None and body.get("schedule_id") != schedule_id:
@@ -121,7 +126,7 @@ class BatchClient:
                 return body
         except urllib.error.HTTPError as exc:
             raise BatchUnavailable("batch_unavailable") from exc
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+        except (OSError, HTTPException, ValueError, RecursionError) as exc:
             raise BatchUnavailable("batch_unavailable") from exc
 
 

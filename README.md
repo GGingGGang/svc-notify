@@ -26,6 +26,16 @@ Roll out batch before notify, then the web client. The scoped internal request p
 
 Python's `zoneinfo` uses the packaged `tzdata` fallback on systems without an IANA timezone database, including Windows.
 
+### Recent history pagination
+
+Use a user bearer token for `GET /notifications?view=recent&days=30&limit=100`. The optional `schedule_id` filter excludes tests. Days default to 30 and accept 1 through 30. Page size defaults to 100 and accepts 1 through 100. The server sets `from` and `to`. Supplying these or other unknown parameters returns 400. Omitting the view retains the existing history API.
+
+Each response contains `view` set to `recent`, UTC `from` and `to` at millisecond precision, the active account's `timezone`, `has_more`, `next_cursor`, optional `schedule_id` and `notifications`. Rows carry `id`, `dispatch_id`, `channel`, `status`, nullable `reason_code`, `attempt_count`, nullable `scheduled_at` and `created_at`, and `is_test`. Schedule-linked rows include `schedule_id`. The view merges duplicate dispatches and sorts newest first using the scheduled time or, if absent, the creation time. Ties use descending dispatch ID.
+
+While `has_more` is true, repeat the same request with `&cursor=<next_cursor>`. The last page returns `next_cursor` as null. The signed cursor expires 15 minutes after the initial request. It is scoped to the caller, view, days, limit and optional schedule. Invalid, expired or mismatched cursors return `400 invalid_cursor`. The public window remains fixed at the initial `[from, to)`. Both sources exclude records older than 30 days at each request. Delivery outcomes can change between pages.
+
+Deploy batch support for `view=recent` before notify. Both sources apply the same exclusive `before_at` and `before_dispatch_id` position from the last merged row. Notify checks batch's view, owner, schedule scope, position echo and ordering. Missing or inconsistent results return `503 history_incomplete`. No notify schema migration is required.
+
 ### Quiet hours impact
 
 Send a user bearer token to `POST /preferences/notifications/preview` with the same JSON body as the preferences PUT. Use `{"quiet_hours":{"start":"22:00","end":"07:00"}}` or `{"quiet_hours":null}` to preview turning quiet hours off. Both endpoints require distinct times in 24-hour ASCII `HH:MM` format and reject extra or duplicate fields.

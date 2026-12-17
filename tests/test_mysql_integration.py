@@ -49,6 +49,26 @@ class MySQLStoreIntegrationTest(unittest.TestCase):
         self.store.set_preferences(owner, None, None)
         self.assertEqual(self.store.get_preferences(owner), {"quiet_hours": None})
 
+    def test_recent_keyset_breaks_timestamp_ties_and_reads_one_extra(self):
+        owner, sid = str(uuid.uuid4()), str(uuid.uuid4())
+        self.addCleanup(self.store.delete_user, owner, str(uuid.uuid4()))
+        end = datetime.now(timezone.utc).replace(microsecond=0)
+        at = end - timedelta(minutes=10)
+        start = end - timedelta(days=1)
+        ids = sorted([str(uuid.uuid4()) for _ in range(5)], reverse=True)
+        with self.store.connect() as conn, conn.cursor() as cursor:
+            for dispatch, scheduled in zip(ids, [at, at, at, start, end]):
+                cursor.execute(
+                    "INSERT INTO notification_history(id,dispatch_id,user_id,schedule_id,channel,status,scheduled_at) "
+                    "VALUES(%s,%s,%s,%s,'telegram','sent',%s)",
+                    (str(uuid.uuid4()), dispatch, owner, sid, scheduled.replace(tzinfo=None)),
+                )
+            conn.commit()
+        first = self.store.history(owner, start, end, 2, sid, recent=True)
+        self.assertEqual([r["dispatch_id"] for r in first], ids[:3])
+        last = self.store.history(owner, start, end, 2, sid, recent=True, before=(at, ids[1]))
+        self.assertEqual([r["dispatch_id"] for r in last], ids[2:4])
+
     def test_scoped_history_filters_owner_schedule_and_tests_before_limit(self):
         owner, other, sid, target = (str(uuid.uuid4()) for _ in range(4))
         self.addCleanup(self.store.delete_user, owner, str(uuid.uuid4()))
