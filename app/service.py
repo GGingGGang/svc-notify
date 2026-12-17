@@ -356,13 +356,12 @@ class NotifyService:
             self.metrics.record_dispatch_lag((datetime.now(timezone.utc) - scheduled_at).total_seconds())
         if self.storage_available and self.store.is_deleted_user(event["user_id"]):
             return _event_result(event, "cancelled", "account_deleted")
-        if int(event["attempt"]) > 3:
-            return self._persist_result(event, None, scheduled_at, "permanent_failure", "attempt_limit")
-        if event["channel"] != "telegram":
-            return self._persist_result(event, None, scheduled_at, "skipped", "channel_unsupported")
-        if not self.telegram_available:
-            return self._persist_result(event, None, scheduled_at, "skipped", "provider_unavailable")
         store = self._store()
+        if event["channel"] != "telegram" or not self.telegram_available:
+            reason = "channel_unsupported" if event["channel"] != "telegram" else "provider_unavailable"
+            result = store.save_terminal_without_channel(event, "skipped", reason)
+            self._count_completion(result)
+            return result
         channel = store.active_channel(event["user_id"])
         channel_id = channel["id"] if channel else None
         claim, prior = store.claim_dispatch(event, channel_id, scheduled_at)

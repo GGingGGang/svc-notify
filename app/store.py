@@ -382,7 +382,24 @@ class Store:
             return None
         return _quiet_time(row["quiet_start"]), _quiet_time(row["quiet_end"])
 
-    def claim_dispatch(self, event: dict[str, Any], channel_id: str, scheduled_at: datetime) -> tuple[str, dict[str, Any] | None]:
+    @staticmethod
+    def _locked_dispatch(cursor, event: dict[str, Any]):
+        # Attempts have no owner column. Verify the locked history before reading a receipt.
+        dispatch_id = event["dispatch_id"]
+        cursor.execute("SELECT * FROM notification_history WHERE dispatch_id=%s FOR UPDATE", (dispatch_id,))
+        row = cursor.fetchone()
+        if row is not None and (row["is_test"] or row["user_id"] != event["user_id"]
+                                or row["schedule_id"] != event["schedule_id"] or row["channel"] != event["channel"]):
+            raise ValueError("dispatch_identity_mismatch")
+        cursor.execute("SELECT * FROM notification_attempts WHERE dispatch_id=%s AND attempt=%s FOR UPDATE",
+                       (dispatch_id, event["attempt"]))
+        prior = cursor.fetchone()
+        if prior is not None and row is None:
+            raise ValueError("dispatch_history_missing")
+        return row, prior
+
+    def claim_dispatch(self, event: dict[str, Any], channel_id: str | None, scheduled_at: datetime,
+                       *, terminal: tuple[str, str] | None = None) -> tuple[str, dict[str, Any] | None]:
         dispatch_id = event["dispatch_id"]
         attempt = int(event["attempt"])
         user_id = event["user_id"]
@@ -390,32 +407,31 @@ class Store:
             if not self._lock_user(cursor, user_id):
                 conn.rollback()
                 return "deleted", None
-            cursor.execute("SELECT * FROM notification_history WHERE dispatch_id=%s FOR UPDATE", (dispatch_id,))
-            row = cursor.fetchone()
+            row, prior = self._locked_dispatch(cursor, event)
+            if prior is not None:
+                conn.commit()
+                return "replay", _result_from_row(dispatch_id, prior)
             if row is not None and row["processing_attempt"] == attempt and row["status"] == "processing":
                 cursor.execute("SELECT processing_started_at < UTC_TIMESTAMP(3)-INTERVAL 30 SECOND AS stale FROM notification_history WHERE dispatch_id=%s", (dispatch_id,))
                 if not cursor.fetchone()["stale"]:
                     conn.commit()
                     return "in_flight", None
-                result = {"dispatch_id": dispatch_id, "attempt": attempt, "status": "unknown", "reason_code": "worker_interrupted"}
-                cursor.execute("SELECT 1 FROM notification_attempts WHERE dispatch_id=%s AND attempt=%s", (dispatch_id, attempt))
-                result["_new_completion"] = cursor.fetchone() is None
-                self._save_result(cursor, dispatch_id, attempt, "unknown", "worker_interrupted", None, user_id, channel_id, event, scheduled_at)
+                result = self._save_result(cursor, row, event, channel_id, scheduled_at, "unknown", "worker_interrupted", None)
                 conn.commit()
                 return "replay", result
-            cursor.execute("SELECT * FROM notification_attempts WHERE dispatch_id=%s AND attempt=%s", (dispatch_id, attempt))
-            prior_attempt = cursor.fetchone()
-            if prior_attempt is not None:
-                conn.commit()
-                return "replay", _result_from_row(dispatch_id, prior_attempt)
             if row is not None and row["status"] in {"sent", "failed", "skipped", "cancelled", "unknown"}:
                 result = {"dispatch_id": dispatch_id, "attempt": attempt, "status": "cancelled", "reason_code": "already_terminal",
                           "occurred_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
                 conn.commit()
                 return "replay", result
-            if row is not None and attempt != row["attempt_count"] + 1:
+            if row is not None and (row["status"] != "pending" or attempt != row["attempt_count"] + 1):
                 conn.rollback()
                 raise ValueError("attempt_out_of_sequence")
+            if terminal is not None:
+                # A disabled provider needs no intermediate processing claim. Save or replay atomically.
+                result = self._save_result(cursor, row, event, None, scheduled_at, *terminal, None)
+                conn.commit()
+                return "completed", result
             if row is None:
                 notification_id = str(uuid.uuid4())
                 cursor.execute(
@@ -431,60 +447,68 @@ class Store:
             conn.commit()
         return "claimed", None
 
-    def record_result(self, event: dict[str, Any], channel_id: str, scheduled_at: datetime, status: str,
+    def record_result(self, event: dict[str, Any], channel_id: str | None, scheduled_at: datetime, status: str,
                       reason_code: str | None, receipt_id: str | None) -> dict[str, Any]:
         dispatch_id = event["dispatch_id"]
         attempt = int(event["attempt"])
-        result = {"dispatch_id": dispatch_id, "attempt": attempt, "status": status,
-                  "occurred_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
-        if reason_code:
-            result["reason_code"] = reason_code
-        if receipt_id:
-            result["provider_receipt_id"] = receipt_id
         with self.connect() as conn, conn.cursor() as cursor:
             if not self._lock_user(cursor, event["user_id"]):
                 conn.rollback()
                 return {"dispatch_id": dispatch_id, "attempt": attempt, "status": "cancelled",
-                        "reason_code": "account_deleted", "occurred_at": result["occurred_at"], "_new_completion": False}
-            cursor.execute("SELECT 1 FROM notification_attempts WHERE dispatch_id=%s AND attempt=%s", (dispatch_id, attempt))
-            is_new = cursor.fetchone() is None
-            self._save_result(cursor, dispatch_id, attempt, status, reason_code, receipt_id,
-                              event["user_id"], channel_id, event, scheduled_at)
+                        "reason_code": "account_deleted", "occurred_at": _iso(_utc_naive()), "_new_completion": False}
+            row, prior = self._locked_dispatch(cursor, event)
+            if prior is not None:
+                conn.commit()
+                return {**_result_from_row(dispatch_id, prior), "_new_completion": False}
+            if row is not None:
+                finishing_claim = row["processing_attempt"] == attempt and row["processing_started_at"] is not None
+                next_retry = row["status"] == "pending" and attempt == row["attempt_count"] + 1
+                if not (finishing_claim or next_retry):
+                    raise ValueError("attempt_out_of_sequence")
+            result = self._save_result(cursor, row, event, channel_id, scheduled_at, status, reason_code, receipt_id)
             conn.commit()
-        result["_new_completion"] = is_new
         return result
 
-    def _save_result(self, cursor, dispatch_id: str, attempt: int, status: str, reason_code: str | None,
-                     receipt_id: str | None, user_id: str, channel_id: str, event: dict[str, Any], scheduled_at: datetime) -> None:
+    def _save_result(self, cursor, row, event: dict[str, Any], channel_id: str | None, scheduled_at: datetime,
+                     status: str, reason_code: str | None, receipt_id: str | None) -> dict[str, Any]:
+        dispatch_id, attempt = event["dispatch_id"], event["attempt"]
+        occurred_at = _utc_naive()
+        occurred_at = occurred_at.replace(microsecond=occurred_at.microsecond // 1000 * 1000)
         public = {"accepted":"sent", "retryable_failure":"pending", "permanent_failure":"failed",
                   "unknown":"unknown", "cancelled":"cancelled", "skipped":"skipped"}.get(status, "failed")
         cursor.execute(
-            "INSERT INTO notification_attempts(dispatch_id,attempt,status,reason_code,provider_receipt_id) "
-            "VALUES(%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE status=VALUES(status),reason_code=VALUES(reason_code),provider_receipt_id=VALUES(provider_receipt_id)",
-            (dispatch_id, attempt, status, reason_code, receipt_id),
+            "INSERT INTO notification_attempts(dispatch_id,attempt,status,reason_code,provider_receipt_id,occurred_at) "
+            "VALUES(%s,%s,%s,%s,%s,%s)",
+            (dispatch_id, attempt, status, reason_code, receipt_id, occurred_at),
         )
-        cursor.execute(
-            "INSERT INTO notification_history(id,dispatch_id,user_id,channel_id,channel,schedule_id,status,reason_code,provider_receipt_id,attempt_count,scheduled_at,processing_attempt) "
-            "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE status=VALUES(status),reason_code=VALUES(reason_code),provider_receipt_id=VALUES(provider_receipt_id),attempt_count=GREATEST(attempt_count,VALUES(attempt_count)),processing_attempt=VALUES(processing_attempt),processing_started_at=NULL,updated_at=UTC_TIMESTAMP(3)",
-            (str(uuid.uuid4()), dispatch_id, user_id, channel_id, event.get("channel", "push"), event.get("schedule_id"), public, reason_code,
-             receipt_id, attempt, _utc_naive(scheduled_at), attempt),
-        )
+        if row is None:
+            cursor.execute(
+                "INSERT INTO notification_history(id,dispatch_id,user_id,channel_id,channel,schedule_id,status,"
+                "reason_code,provider_receipt_id,attempt_count,scheduled_at,processing_attempt) "
+                "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (str(uuid.uuid4()), dispatch_id, event["user_id"], channel_id, event["channel"], event["schedule_id"],
+                 public, reason_code, receipt_id, attempt, _utc_naive(scheduled_at), attempt),
+            )
+        else:
+            cursor.execute(
+                "UPDATE notification_history SET status=%s,reason_code=%s,provider_receipt_id=%s,attempt_count=%s,"
+                "processing_attempt=%s,processing_started_at=NULL,updated_at=UTC_TIMESTAMP(3) WHERE id=%s",
+                (public, reason_code, receipt_id, attempt, attempt, row["id"]),
+            )
+        result = _result_from_row(dispatch_id, {"attempt": attempt, "status": status, "reason_code": reason_code,
+                                               "provider_receipt_id": receipt_id, "occurred_at": occurred_at})
+        result["_new_completion"] = True
+        return result
 
     def save_terminal_without_channel(self, event: dict[str, Any], status: str, reason_code: str) -> dict[str, Any]:
-        dispatch_id, attempt = event["dispatch_id"], int(event["attempt"])
-        result = {"dispatch_id": dispatch_id, "attempt": attempt, "status": status,
-                  "reason_code": reason_code, "occurred_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
-        with self.connect() as conn, conn.cursor() as cursor:
-            if not self._lock_user(cursor, event["user_id"]):
-                conn.rollback()
-                result.update(status="cancelled", reason_code="account_deleted", _new_completion=False)
-                return result
-            cursor.execute("SELECT 1 FROM notification_attempts WHERE dispatch_id=%s AND attempt=%s", (dispatch_id, attempt))
-            is_new = cursor.fetchone() is None
-            self._save_result(cursor, dispatch_id, attempt, status, reason_code, None,
-                              event["user_id"], None, event, _parse_time(event["remind_at"]))
-            conn.commit()
-        result["_new_completion"] = is_new
+        state, result = self.claim_dispatch(event, None, _parse_time(event["remind_at"]), terminal=(status, reason_code))
+        if state == "in_flight":
+            return {"in_flight": True}
+        if state == "deleted":
+            return {"dispatch_id": event["dispatch_id"], "attempt": event["attempt"], "status": "cancelled",
+                    "reason_code": "account_deleted", "occurred_at": _iso(_utc_naive()), "_new_completion": False}
+        assert result is not None
+        result.setdefault("_new_completion", False)
         return result
 
     def cleanup(self, now: datetime | None = None) -> int:
@@ -535,12 +559,12 @@ def _mask_chat(chat_id: str) -> str:
 
 def _parse_time(value: str) -> datetime:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    return _utc_naive(parsed)
+    return parsed.astimezone(timezone.utc)
 
 
 def _result_from_row(dispatch_id: str, row: dict[str, Any]) -> dict[str, Any]:
     result = {"dispatch_id": dispatch_id, "attempt": row["attempt"], "status": row["status"],
-              "occurred_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
+              "occurred_at": _iso(row["occurred_at"])}
     if row.get("reason_code"):
         result["reason_code"] = row["reason_code"]
     if row.get("provider_receipt_id"):

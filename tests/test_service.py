@@ -38,6 +38,9 @@ class FakeStore:
         self.saved.append(result)
         return result
 
+    def save_terminal_without_channel(self, event, status, reason):
+        return self.record_result(event, None, None, status, reason, None)
+
     def history(self, _user, from_at, to_at, _limit=100, schedule_id=None):
         self.history_range = (from_at, to_at)
         return []
@@ -101,6 +104,60 @@ class NotifyServiceTest(unittest.TestCase):
         result = self.service.deliver(self.event)
         self.assertEqual((result["status"], result["reason_code"]), ("skipped", "channel_unsupported"))
         self.telegram.send_reminder.assert_not_called()
+
+    def test_disabled_provider_replays_saved_acceptance_without_send_or_metric(self):
+        self.telegram.configured = False
+        self.service.metrics = Mock()
+        self.store.active_channel = Mock()
+        prior = {"dispatch_id": "dispatch", "attempt": 1, "status": "accepted",
+                 "provider_receipt_id": "receipt", "occurred_at": "2026-12-18T01:00:00.000Z"}
+        self.store.save_terminal_without_channel = Mock(return_value=dict(prior, _new_completion=False))
+        self.assertEqual(self.service.deliver(self.event), prior)
+        self.store.save_terminal_without_channel.assert_called_once_with(self.event, "skipped", "provider_unavailable")
+        self.store.active_channel.assert_not_called()
+        self.service.metrics.record_attempt_completion.assert_not_called()
+        self.telegram.send_reminder.assert_not_called()
+        self.assertEqual(self.store.saved, [])
+
+    def test_disabled_provider_only_counts_new_completions(self):
+        self.telegram.configured = False
+        self.service.metrics = Mock()
+        skip = {"dispatch_id": "dispatch", "attempt": 1, "status": "skipped", "reason_code": "provider_unavailable"}
+        self.store.save_terminal_without_channel = Mock(side_effect=[
+            {"in_flight": True}, dict(skip, _new_completion=True), dict(skip, _new_completion=False)])
+        self.assertEqual(self.service.deliver(self.event), {"in_flight": True})
+        self.assertEqual(self.service.deliver(self.event), skip)
+        self.assertEqual(self.service.deliver(self.event), skip)
+        self.service.metrics.record_attempt_completion.assert_called_once_with("skipped")
+        self.telegram.send_reminder.assert_not_called()
+
+    def test_store_replays_prior_attempt_before_examining_current_processing(self):
+        store = Store.__new__(Store)
+        store._lock_user = Mock(return_value=True)
+        store.connect = MagicMock()
+        cursor = store.connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+        row = {"user_id": "user", "schedule_id": "schedule", "channel": "telegram", "is_test": 0,
+               "processing_attempt": 2, "status": "processing"}
+        prior = {"attempt": 1, "status": "retryable_failure", "reason_code": "busy",
+                 "occurred_at": datetime(2026, 12, 18, 1, 2, 3, 456000)}
+        cursor.fetchone.side_effect = [row, prior, row, prior]
+        first = store.save_terminal_without_channel(self.event, "skipped", "provider_unavailable")
+        late = store.record_result(self.event, None, datetime.now(timezone.utc), "accepted", None, "late")
+        self.assertEqual(first, late)
+        self.assertEqual(first, {"dispatch_id": "dispatch", "attempt": 1, "status": "retryable_failure",
+                                 "reason_code": "busy", "occurred_at": "2026-12-18T01:02:03.456Z",
+                                 "_new_completion": False})
+        self.assertTrue(all(c.args[0].startswith("SELECT") for c in cursor.execute.call_args_list))
+
+    def test_foreign_or_test_history_cannot_reveal_the_prior_receipt(self):
+        owner = {"user_id": "user", "schedule_id": "schedule", "channel": "telegram", "is_test": 0}
+        for mismatch in ({"user_id": "other"}, {"schedule_id": "other"}, {"channel": "push"}, {"is_test": 1}):
+            cursor = Mock()
+            cursor.fetchone.return_value = {**owner, **mismatch}
+            with self.subTest(mismatch=mismatch), self.assertRaisesRegex(ValueError, "dispatch_identity_mismatch"):
+                Store._locked_dispatch(cursor, self.event)
+            cursor.execute.assert_called_once()
+            self.assertNotIn("notification_attempts", cursor.execute.call_args.args[0])
 
     def test_dnd_handles_midnight_wrap(self):
         self.assertTrue(_in_quiet_hours("23:30", "22:00", "07:00"))
